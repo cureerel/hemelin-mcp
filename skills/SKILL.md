@@ -38,6 +38,17 @@ Register in `mcpServers`:
 }
 ```
 
+### Quick Tool Reference (Built-in One-Call Helpers)
+| Tool | What it does | Why it helps |
+| --- | --- | --- |
+| `compose_listing` | Uploads `file_paths[]`/`directory`, auto-geocodes, creates & publishes in one call | Single-call listing creation |
+| `batch_upload_media` | Alias for `upload_media` with `file_paths[]`/`directory`; returns keys + public URLs | Eliminates separate URL-building step |
+| `preview_listing` | Returns short summary (`name`, `rent`, `images_count`, `geocode`, `status`) | Lets user review draft before publishing |
+| `compose_booking` | Accepts `listing_id`, `rent_amount`, `deposit`, `start_date`, optional `special_instructions` | Single-call booking once user confirms |
+| `list_bookings_by_range` | Filters bookings overlapping `start_date`..`end_date` | Fast availability check |
+| `update_booking_status` | Updates booking status (`accepted`, `rejected`, `completed`, `cancelled`) + optional `reason` | Unified post-creation booking updates |
+| `rate_listing` | Submits a `1-5` rating + optional `comment` for a listing | Immediate feedback loop |
+
 ---
 
 ## Step 2 — Log In (Required Before Creating/Updating Anything)
