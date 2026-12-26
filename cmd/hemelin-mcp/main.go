@@ -2,11 +2,16 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"log"
 	"mime"
 	"net"
@@ -44,10 +49,38 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+type toolAnnotations struct {
+	ReadOnlyHint    *bool `json:"readOnlyHint,omitempty"`
+	DestructiveHint *bool `json:"destructiveHint,omitempty"`
+	IdempotentHint  *bool `json:"idempotentHint,omitempty"`
+}
+
 type toolDef struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	InputSchema map[string]any   `json:"inputSchema"`
+	Annotations *toolAnnotations `json:"annotations,omitempty"`
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+var (
+	readOnlyAnn    = &toolAnnotations{ReadOnlyHint: boolPtr(true), DestructiveHint: boolPtr(false), IdempotentHint: boolPtr(true)}
+	destructiveAnn = &toolAnnotations{ReadOnlyHint: boolPtr(false), DestructiveHint: boolPtr(true), IdempotentHint: boolPtr(false)}
+	idempotentAnn  = &toolAnnotations{ReadOnlyHint: boolPtr(false), DestructiveHint: boolPtr(false), IdempotentHint: boolPtr(true)}
+)
+
+var (
+	idemMu    sync.Mutex
+	idemCache = map[string]string{}
+)
+
+func webBaseURL(webLoginURL string) string {
+	u, err := url.Parse(strings.TrimSpace(webLoginURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 var (
@@ -125,64 +158,98 @@ func objSchema(props map[string]any, required ...string) map[string]any {
 func strProp(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 func numProp(desc string) map[string]any { return map[string]any{"type": "number", "description": desc} }
 func intProp(desc string) map[string]any { return map[string]any{"type": "integer", "description": desc} }
+func boolProp(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
+func enumProp(desc string, values ...string) map[string]any {
+	return map[string]any{"type": "string", "description": desc, "enum": values}
+}
 func arrStrProp(desc string) map[string]any {
 	return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": desc}
 }
 
 func allTools() []toolDef {
 	return []toolDef{
-		// Auth & STS Key Management (User-only; zero admin/moderator tools)
-		{Name: "mcp_web_login", Description: "Get the reusable browser login URL (WEB_LOGIN_URL + callback) so the user can sign in and authorize this MCP session.", InputSchema: objSchema(map[string]any{})},
+		// Identity, Health & STS Key Management (User-only; zero admin/moderator tools)
+		{Name: "mcp_web_login", Description: "Get the reusable browser login URL (WEB_LOGIN_URL + callback) so the user can sign in and authorize this MCP session.", InputSchema: objSchema(map[string]any{}), Annotations: readOnlyAnn},
 		{Name: "mcp_login", Description: "Direct login with email + password (fallback when browser is unavailable).", InputSchema: objSchema(map[string]any{
 			"email": strProp("User email"), "password": strProp("User password"), "agent_name": strProp("Optional agent label"), "ttl_hours": intProp("STS key lifetime in hours (default 2, max 24)"),
 		}, "email", "password")},
-		{Name: "mcp_exchange_sts", Description: "Exchange an STS key (hm_sts_...) for a fresh user access token.", InputSchema: objSchema(map[string]any{"sts_key": strProp("STS key")}, "sts_key")},
-		{Name: "create_sts_key", Description: "Create a new STS key for the signed-in user.", InputSchema: objSchema(map[string]any{"name": strProp("Agent key label"), "ttl_hours": intProp("Lifetime in hours (default 2, max 24)")})},
-		{Name: "list_sts_keys", Description: "List the signed-in user's STS keys.", InputSchema: objSchema(map[string]any{})},
-		{Name: "revoke_sts_key", Description: "Revoke an STS key by ID.", InputSchema: objSchema(map[string]any{"id": strProp("STS key ID")}, "id")},
+		{Name: "mcp_exchange_sts", Description: "Exchange an STS key (hm_sts_...) for a fresh user access token.", InputSchema: objSchema(map[string]any{"sts_key": strProp("STS key")}, "sts_key"), Annotations: idempotentAnn},
+		{Name: "whoami", Description: "Return the signed-in user's profile (user_id, name, email, role).", InputSchema: objSchema(map[string]any{}), Annotations: readOnlyAnn},
+		{Name: "get_profile", Description: "Alias for whoami: return the signed-in user's profile.", InputSchema: objSchema(map[string]any{}), Annotations: readOnlyAnn},
+		{Name: "session_info", Description: "Return STS session status, API URL, and token expiry seconds remaining.", InputSchema: objSchema(map[string]any{}), Annotations: readOnlyAnn},
+		{Name: "logout", Description: "Clear the local persisted MCP session (~/.hemelin/session.json).", InputSchema: objSchema(map[string]any{}), Annotations: destructiveAnn},
+		{Name: "health", Description: "Report API reachability, auth state, and server version.", InputSchema: objSchema(map[string]any{}), Annotations: readOnlyAnn},
+		{Name: "server_info", Description: "Report hemelin-mcp version, configured endpoints, and capabilities.", InputSchema: objSchema(map[string]any{}), Annotations: readOnlyAnn},
+		{Name: "create_sts_key", Description: "Create a new STS key for the signed-in user (optionally read_only).", InputSchema: objSchema(map[string]any{"name": strProp("Agent key label"), "ttl_hours": intProp("Lifetime in hours (default 2, max 720)"), "read_only": boolProp("If true, issues a read-only STS key")})},
+		{Name: "list_sts_keys", Description: "List the signed-in user's STS keys.", InputSchema: objSchema(map[string]any{}), Annotations: readOnlyAnn},
+		{Name: "revoke_sts_key", Description: "Revoke an STS key by ID.", InputSchema: objSchema(map[string]any{"id": strProp("STS key ID")}, "id"), Annotations: destructiveAnn},
 
-		// Media / Asset Upload & One-Shot Compose
-		{Name: "upload_media", Description: "Upload one file, multiple file_paths[], or all images/videos in a directory. Returns storage keys AND resolved public URLs.", InputSchema: objSchema(map[string]any{
+		// Geocode, Media & One-Shot Compose
+		{Name: "geocode", Description: "Pre-check an address + city to get latitude/longitude before uploading media.", InputSchema: objSchema(map[string]any{
+			"address": strProp("Street address / locality"), "city": strProp("City"),
+		}, "address", "city"), Annotations: readOnlyAnn},
+		{Name: "upload_media", Description: "Upload one file, multiple file_paths[], or all images/videos in a directory. Returns storage keys, public URLs, and image dimensions.", InputSchema: objSchema(map[string]any{
 			"file_path":  strProp("Single file path"),
 			"file_paths": arrStrProp("Array of local file paths"),
 			"directory":  strProp("Directory containing images/videos to upload"),
-			"scope":      strProp("listing | spot (default: listing)"),
+			"scope":      enumProp("Storage scope (default: listing)", "listing", "spot"),
 		})},
-		{Name: "batch_upload_media", Description: "Alias for upload_media with file_paths[] or directory; returns keys AND public URLs.", InputSchema: objSchema(map[string]any{
+		{Name: "batch_upload_media", Description: "Alias for upload_media with file_paths[] or directory; returns keys, public URLs, and image dimensions.", InputSchema: objSchema(map[string]any{
 			"file_paths": arrStrProp("Array of local file paths"),
 			"directory":  strProp("Directory containing images/videos to upload"),
-			"scope":      strProp("listing | spot (default: listing)"),
+			"scope":      enumProp("Storage scope (default: listing)", "listing", "spot"),
 		})},
-		{Name: "compose_listing", Description: "One-shot tool: uploads file_paths[] or directory, auto-geocodes if lat/lng omitted, creates the listing, and publishes it.", InputSchema: objSchema(map[string]any{
-			"name": strProp("Title"), "description": strProp("Description"), "property_type": strProp("apartment|house|room|pg|studio|villa|commercial|plot"),
+		{Name: "compose_listing", Description: "One-shot tool: uploads file_paths[] or directory, auto-geocodes if lat/lng omitted, creates, and publishes. Supports dry_run and idempotency_key.", InputSchema: objSchema(map[string]any{
+			"name": strProp("Title"), "description": strProp("Description"),
+			"property_type": enumProp("Property type", "apartment", "house", "room", "pg", "studio", "villa", "commercial", "plot"),
 			"rent_amount": numProp("Rent amount"), "city": strProp("City"), "address_line1": strProp("Street address"),
 			"latitude": numProp("Optional latitude (auto-geocoded if omitted)"), "longitude": numProp("Optional longitude (auto-geocoded if omitted)"),
 			"file_paths": arrStrProp("Local image/video paths (first is cover)"), "directory": strProp("Optional folder of images"),
 			"deposit": numProp("Optional deposit"), "bedrooms": intProp("Optional bedrooms"), "bathrooms": intProp("Optional bathrooms"),
+			"dry_run": boolProp("If true, validates schema, files, and geocode without creating"),
+			"idempotency_key": strProp("Optional unique key to prevent duplicate creation on retry"),
 		}, "name", "description", "rent_amount", "city", "address_line1")},
 
 		// Listings (User / Host)
-		{Name: "search_listings", Description: "Search property listings with keyword, city, locality, property_type, price range, sort, and pagination.", InputSchema: objSchema(map[string]any{
+		{Name: "search_listings", Description: "Search property listings with keyword, city, locality, property_type, price range, extended filters, sort, and pagination.", InputSchema: objSchema(map[string]any{
 			"q": strProp("Search query"), "city": strProp("City"), "locality": strProp("Locality"), "region": strProp("State/Region"),
-			"property_type": strProp("apartment|house|room|pg|studio|villa|commercial|plot"),
+			"property_type": enumProp("Property type", "apartment", "house", "room", "pg", "studio", "villa", "commercial", "plot"),
 			"rent_min": numProp("Minimum rent"), "rent_max": numProp("Maximum rent"),
-			"sort": strProp("latest|rent_asc|rent_desc|distance"), "limit": intProp("Page size"), "cursor": strProp("Next page cursor"),
-		})},
-		{Name: "get_listing", Description: "Get details for a property listing by ID.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id")},
-		{Name: "preview_listing", Description: "Return a concise summary (name, rent, images_count, geocode, status) for a listing before publishing.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id")},
-		{Name: "my_listings", Description: "List properties created by the signed-in user.", InputSchema: objSchema(map[string]any{})},
-		{Name: "create_listing", Description: "Create a new property listing draft (auto-geocodes lat/lng from address_line1+city if omitted).", InputSchema: objSchema(map[string]any{
-			"name": strProp("Title"), "description": strProp("Description"), "property_type": strProp("Property type slug"),
+			"bedrooms_min": intProp("Minimum bedrooms"), "furnishing": enumProp("Furnishing", "furnished", "semi_furnished", "unfurnished"),
+			"available_from": strProp("YYYY-MM-DD"), "pets": boolProp("Pets allowed"),
+			"sort": enumProp("Sort order", "latest", "rent_asc", "rent_desc", "distance"), "limit": intProp("Page size"), "cursor": strProp("Next page cursor"),
+		}), Annotations: readOnlyAnn},
+		{Name: "nearby_listings", Description: "Find property listings near lat/lng sorted by distance.", InputSchema: objSchema(map[string]any{
+			"lat": numProp("Latitude"), "lng": numProp("Longitude"), "limit": intProp("Max results"),
+			"property_type": enumProp("Property type", "apartment", "house", "room", "pg", "studio", "villa", "commercial", "plot"),
+			"rent_max": numProp("Maximum rent"),
+		}, "lat", "lng"), Annotations: readOnlyAnn},
+		{Name: "list_localities", Description: "List localities/places for a city (default country: india).", InputSchema: objSchema(map[string]any{
+			"city": strProp("City slug or name"), "state": strProp("State slug or name"), "country": strProp("Country (default: india)"),
+		}), Annotations: readOnlyAnn},
+		{Name: "get_listing", Description: "Get details for a property listing by ID.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id"), Annotations: readOnlyAnn},
+		{Name: "preview_listing", Description: "Return a concise summary (name, rent, images_count, geocode, status, web_url) for a listing.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id"), Annotations: readOnlyAnn},
+		{Name: "my_listings", Description: "List properties created by the signed-in user.", InputSchema: objSchema(map[string]any{}), Annotations: readOnlyAnn},
+		{Name: "create_listing", Description: "Create a new property listing draft (auto-geocodes lat/lng from address_line1+city if omitted). Supports idempotency_key.", InputSchema: objSchema(map[string]any{
+			"name": strProp("Title"), "description": strProp("Description"),
+			"property_type": enumProp("Property type", "apartment", "house", "room", "pg", "studio", "villa", "commercial", "plot"),
 			"rent_amount": numProp("Rent amount"), "city": strProp("City"), "address_line1": strProp("Street address"),
 			"latitude": numProp("Optional latitude"), "longitude": numProp("Optional longitude"),
 			"images": arrStrProp("Storage keys from upload_media (first is cover)"),
+			"idempotency_key": strProp("Optional unique key to prevent duplicate creation on retry"),
 		}, "name", "description", "rent_amount", "city", "address_line1")},
+		{Name: "duplicate_listing", Description: "Clone an existing listing as a new draft with optional patch overrides.", InputSchema: objSchema(map[string]any{
+			"id": strProp("Source Listing ID"), "patch": map[string]any{"type": "object", "description": "Optional fields to override"},
+		}, "id")},
+		{Name: "update_images", Description: "Replace or reorder listing images (first key is cover).", InputSchema: objSchema(map[string]any{
+			"id": strProp("Listing ID"), "images": arrStrProp("Ordered storage keys"),
+		}, "id", "images"), Annotations: idempotentAnn},
 		{Name: "update_listing", Description: "Update an existing property listing owned by the user.", InputSchema: objSchema(map[string]any{
 			"id": strProp("Listing ID"), "patch": map[string]any{"type": "object", "description": "Fields to update"},
-		}, "id", "patch")},
-		{Name: "publish_listing", Description: "Publish a draft/paused listing.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id")},
-		{Name: "pause_listing", Description: "Pause an active listing.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id")},
-		{Name: "delete_listing", Description: "Delete a listing owned by the user.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id")},
+		}, "id", "patch"), Annotations: idempotentAnn},
+		{Name: "publish_listing", Description: "Publish a draft/paused listing.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id"), Annotations: idempotentAnn},
+		{Name: "pause_listing", Description: "Pause an active listing.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id"), Annotations: idempotentAnn},
+		{Name: "delete_listing", Description: "Delete a listing owned by the user.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id"), Annotations: destructiveAnn},
 
 		// Tourist Spots (User)
 		{Name: "search_spots", Description: "Search tourist spots by keyword, category, and coordinates.", InputSchema: objSchema(map[string]any{
@@ -206,45 +273,53 @@ func allTools() []toolDef {
 		}, "id", "reason")},
 
 		// Bookings (unified string IDs, numeric money)
-		{Name: "create_booking", Description: "Request a booking for a listing (use ask -> match -> confirm flow).", InputSchema: objSchema(map[string]any{
+		{Name: "get_availability", Description: "Check if a listing is available or already booked.", InputSchema: objSchema(map[string]any{"listing_id": strProp("Listing ID")}, "listing_id"), Annotations: readOnlyAnn},
+		{Name: "create_booking", Description: "Request a booking for a listing (use ask -> match -> confirm flow). Supports idempotency_key.", InputSchema: objSchema(map[string]any{
 			"listing_id": strProp("Listing ID"), "rent_amount": numProp("Rent amount"), "deposit": numProp("Deposit"), "start_date": strProp("YYYY-MM-DD"),
+			"idempotency_key": strProp("Optional unique key to prevent duplicate booking on retry"),
 		}, "listing_id", "rent_amount", "deposit", "start_date")},
-		{Name: "compose_booking", Description: "Submit a confirmed booking with optional special_instructions.", InputSchema: objSchema(map[string]any{
-			"listing_id": strProp("Listing ID"), "rent_amount": numProp("Rent amount"), "deposit": numProp("Deposit"), "start_date": strProp("YYYY-MM-DD"), "special_instructions": strProp("Optional note"),
+		{Name: "compose_booking", Description: "Submit a confirmed booking with optional special_instructions and idempotency_key.", InputSchema: objSchema(map[string]any{
+			"listing_id": strProp("Listing ID"), "rent_amount": numProp("Rent amount"), "deposit": numProp("Deposit"), "start_date": strProp("YYYY-MM-DD"),
+			"special_instructions": strProp("Optional note"), "idempotency_key": strProp("Optional unique key"),
 		}, "listing_id", "rent_amount", "deposit", "start_date")},
-		{Name: "my_bookings", Description: "List bookings for the signed-in user (as tenant or host).", InputSchema: objSchema(map[string]any{})},
+		{Name: "my_bookings", Description: "List bookings for the signed-in user (as tenant or host).", InputSchema: objSchema(map[string]any{}), Annotations: readOnlyAnn},
 		{Name: "list_bookings_by_range", Description: "List user bookings overlapping start_date..end_date (YYYY-MM-DD).", InputSchema: objSchema(map[string]any{
 			"start_date": strProp("YYYY-MM-DD"), "end_date": strProp("YYYY-MM-DD"),
-		}, "start_date", "end_date")},
-		{Name: "get_booking", Description: "Get booking details by ID.", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID")}, "id")},
+		}, "start_date", "end_date"), Annotations: readOnlyAnn},
+		{Name: "get_booking", Description: "Get booking details by ID.", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID")}, "id"), Annotations: readOnlyAnn},
 		{Name: "update_booking_status", Description: "Update booking status: accepted | rejected | completed | cancelled.", InputSchema: objSchema(map[string]any{
-			"id": strProp("Booking ID"), "status": strProp("accepted|rejected|completed|cancelled"), "reason": strProp("Optional reason for rejection"),
+			"id": strProp("Booking ID"), "status": enumProp("New status", "accepted", "rejected", "completed", "cancelled"), "reason": strProp("Optional reason for rejection"),
 		}, "id", "status")},
 		{Name: "accept_booking", Description: "Accept a pending booking (host).", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID")}, "id")},
 		{Name: "reject_booking", Description: "Reject a pending booking (host).", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID"), "reason": strProp("Reason")}, "id", "reason")},
 		{Name: "complete_booking", Description: "Mark a booking completed.", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID")}, "id")},
-		{Name: "cancel_booking", Description: "Cancel a booking.", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID")}, "id")},
+		{Name: "cancel_booking", Description: "Cancel a booking.", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID")}, "id"), Annotations: destructiveAnn},
 
 		// Chat & Notifications
-		{Name: "list_conversations", Description: "List the user's chat conversations.", InputSchema: objSchema(map[string]any{})},
-		{Name: "list_messages", Description: "List messages in a conversation.", InputSchema: objSchema(map[string]any{"conversation_id": strProp("Conversation ID")}, "conversation_id")},
+		{Name: "unread_count", Description: "Get unread notification and conversation counts cheaply.", InputSchema: objSchema(map[string]any{}), Annotations: readOnlyAnn},
+		{Name: "list_conversations", Description: "List the user's chat conversations.", InputSchema: objSchema(map[string]any{}), Annotations: readOnlyAnn},
+		{Name: "list_messages", Description: "List messages in a conversation.", InputSchema: objSchema(map[string]any{"conversation_id": strProp("Conversation ID")}, "conversation_id"), Annotations: readOnlyAnn},
+		{Name: "search_messages", Description: "Search messages in a conversation by keyword.", InputSchema: objSchema(map[string]any{"conversation_id": strProp("Conversation ID"), "q": strProp("Keyword")}, "conversation_id", "q"), Annotations: readOnlyAnn},
 		{Name: "send_message", Description: "Send a chat message in a conversation.", InputSchema: objSchema(map[string]any{"conversation_id": strProp("Conversation ID"), "body": strProp("Message text")}, "conversation_id", "body")},
 		{Name: "create_direct_chat", Description: "Start or open a direct chat with another user.", InputSchema: objSchema(map[string]any{"other_user_id": strProp("Target user ID")}, "other_user_id")},
-		{Name: "list_notifications", Description: "List the user's notifications.", InputSchema: objSchema(map[string]any{})},
-		{Name: "mark_notification_read", Description: "Mark a notification as read.", InputSchema: objSchema(map[string]any{"id": strProp("Notification ID")}, "id")},
+		{Name: "list_notifications", Description: "List the user's notifications.", InputSchema: objSchema(map[string]any{}), Annotations: readOnlyAnn},
+		{Name: "mark_notification_read", Description: "Mark a notification as read.", InputSchema: objSchema(map[string]any{"id": strProp("Notification ID")}, "id"), Annotations: idempotentAnn},
 
-		// Ratings & Places
-		{Name: "get_rating_config", Description: "Get dynamic rating criteria for listing, host, user, or spot.", InputSchema: objSchema(map[string]any{"target_type": strProp("listing|host|user|spot")}, "target_type")},
-		{Name: "get_rating_summary", Description: "Get rating average and breakdown for a target.", InputSchema: objSchema(map[string]any{"target_type": strProp("listing|host|user|spot"), "target_id": strProp("Target ID")}, "target_type", "target_id")},
-		{Name: "list_reviews", Description: "List reviews for a target.", InputSchema: objSchema(map[string]any{"target_type": strProp("listing|host|user|spot"), "target_id": strProp("Target ID")}, "target_type", "target_id")},
+		// Ratings, Places & Batch
+		{Name: "get_rating_config", Description: "Get dynamic rating criteria for listing, host, user, or spot.", InputSchema: objSchema(map[string]any{"target_type": enumProp("Target type", "listing", "host", "user", "spot")}, "target_type"), Annotations: readOnlyAnn},
+		{Name: "get_rating_summary", Description: "Get rating average and breakdown for a target.", InputSchema: objSchema(map[string]any{"target_type": enumProp("Target type", "listing", "host", "user", "spot"), "target_id": strProp("Target ID")}, "target_type", "target_id"), Annotations: readOnlyAnn},
+		{Name: "list_reviews", Description: "List reviews for a target.", InputSchema: objSchema(map[string]any{"target_type": enumProp("Target type", "listing", "host", "user", "spot"), "target_id": strProp("Target ID")}, "target_type", "target_id"), Annotations: readOnlyAnn},
 		{Name: "submit_review", Description: "Submit a rating & review for a listing, host, user, or spot.", InputSchema: objSchema(map[string]any{
-			"target_type": strProp("listing|host|user|spot"), "target_id": strProp("Target ID"), "overall_rating": numProp("1-5"), "comment": strProp("Comment"),
+			"target_type": enumProp("Target type", "listing", "host", "user", "spot"), "target_id": strProp("Target ID"), "overall_rating": numProp("1-5"), "comment": strProp("Comment"),
 			"criteria": map[string]any{"type": "array", "description": "Array of {key, rating}"},
 		}, "target_type", "target_id", "overall_rating")},
 		{Name: "rate_listing", Description: "Submit a 1-5 rating and optional comment for a listing.", InputSchema: objSchema(map[string]any{
 			"listing_id": strProp("Listing ID"), "rating": numProp("1-5"), "comment": strProp("Optional comment"),
 		}, "listing_id", "rating")},
-		{Name: "places_overview", Description: "Get countries, cities, and property types overview.", InputSchema: objSchema(map[string]any{})},
+		{Name: "places_overview", Description: "Get countries, cities, and property types overview.", InputSchema: objSchema(map[string]any{}), Annotations: readOnlyAnn},
+		{Name: "batch", Description: "Execute up to 10 read/write tool calls in one RPC round-trip.", InputSchema: objSchema(map[string]any{
+			"calls": map[string]any{"type": "array", "description": "Array of {name, arguments}"},
+		}, "calls")},
 	}
 }
 
@@ -310,7 +385,12 @@ func uploadBatch(ctx context.Context, cli *client.HemelinClient, tok, scope stri
 			return nil, nil, err
 		}
 		keys = append(keys, key)
-		items = append(items, map[string]any{"file": fp, "key": key, "url": pubURL, "content_type": ct, "size": len(data)})
+		item := map[string]any{"file": fp, "key": key, "url": pubURL, "content_type": ct, "size": len(data)}
+		if cfg, _, derr := image.DecodeConfig(bytes.NewReader(data)); derr == nil {
+			item["width"] = cfg.Width
+			item["height"] = cfg.Height
+		}
+		items = append(items, item)
 	}
 	return items, keys, nil
 }
@@ -363,11 +443,94 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 		}
 		b, _ := json.Marshal(res)
 		return string(b), nil
+	case "session_info":
+		_, err := cli.EnsureToken(ctx, overrideSTS, true)
+		hasSTS, exp := cli.SessionInfo()
+		rem := int64(0)
+		if !exp.IsZero() && exp.After(time.Now().UTC()) {
+			rem = int64(time.Until(exp).Seconds())
+		}
+		b, _ := json.Marshal(map[string]any{
+			"authenticated":     err == nil,
+			"has_sts_key":       hasSTS,
+			"access_expires_at": exp,
+			"seconds_remaining": rem,
+			"api_url":           cfg.APIURL,
+			"web_login_url":     cfg.WebLoginURL,
+		})
+		return string(b), nil
+	case "logout":
+		cli.ClearSession()
+		return `{"ok":true,"authenticated":false}`, nil
+	case "health":
+		_, tokErr := cli.EnsureToken(ctx, overrideSTS, true)
+		_, pingErr := cli.Do(ctx, "GET", "/search/places", nil, "")
+		b, _ := json.Marshal(map[string]any{
+			"ok":            pingErr == nil,
+			"version":       mcpVersion,
+			"api_url":       cfg.APIURL,
+			"api_reachable": pingErr == nil,
+			"authenticated": tokErr == nil,
+		})
+		return string(b), nil
+	case "server_info":
+		b, _ := json.Marshal(map[string]any{
+			"name":          "hemelin-mcp",
+			"version":       mcpVersion,
+			"api_url":       cfg.APIURL,
+			"web_login_url": cfg.WebLoginURL,
+			"capabilities":  []string{"structuredContent", "annotations", "idempotency_key", "dry_run", "batch", "geocode"},
+		})
+		return string(b), nil
+	case "geocode":
+		lat, lng, gerr := client.GeocodeAddress(ctx, str("address"), str("city"))
+		if gerr != nil {
+			return "", jsonErr("geocode_failed", gerr.Error(), nil)
+		}
+		b, _ := json.Marshal(map[string]any{"latitude": lat, "longitude": lng, "address": str("address"), "city": str("city")})
+		return string(b), nil
+	case "batch":
+		rawCalls, _ := args["calls"].([]any)
+		if len(rawCalls) == 0 {
+			return "", jsonErr("invalid_input", "calls array is required", nil)
+		}
+		if len(rawCalls) > 10 {
+			rawCalls = rawCalls[:10]
+		}
+		results := make([]map[string]any, 0, len(rawCalls))
+		for _, item := range rawCalls {
+			callMap, _ := item.(map[string]any)
+			tName, _ := callMap["name"].(string)
+			tArgs, _ := callMap["arguments"].(map[string]any)
+			if tArgs == nil {
+				tArgs = map[string]any{}
+			}
+			if tName == "batch" {
+				results = append(results, map[string]any{"name": tName, "error": "nested batch not allowed"})
+				continue
+			}
+			resText, rerr := callTool(ctx, cfg, cli, tName, tArgs, overrideSTS)
+			if rerr != nil {
+				results = append(results, map[string]any{"name": tName, "error": rerr.Error()})
+			} else {
+				var parsed any
+				if json.Unmarshal([]byte(resText), &parsed) == nil {
+					results = append(results, map[string]any{"name": tName, "result": parsed})
+				} else {
+					results = append(results, map[string]any{"name": tName, "result": resText})
+				}
+			}
+		}
+		b, _ := json.Marshal(map[string]any{"results": results, "count": len(results)})
+		return string(b), nil
 	}
 
 	isPublicRead := map[string]bool{
 		"search_listings":    true,
+		"nearby_listings":    true,
+		"list_localities":    true,
 		"get_listing":        true,
+		"preview_listing":    true,
 		"search_spots":       true,
 		"nearby_spots":       true,
 		"get_spot":           true,
@@ -391,8 +554,23 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 	var body any
 
 	switch name {
+	case "whoami", "get_profile":
+		uid := client.UserIDFromJWT(tok)
+		if uid == "" {
+			return "", jsonErr("profile_error", "could not determine user_id from token", nil)
+		}
+		method, path = "GET", "/user/"+uid
 	case "create_sts_key":
-		method, path, body = "POST", "/auth/mcp/sts-keys", args
+		reqBody := map[string]any{}
+		for k, v := range args {
+			if k != "read_only" {
+				reqBody[k] = v
+			}
+		}
+		if ro, ok := args["read_only"].(bool); ok && ro {
+			reqBody["scopes"] = []string{"read"}
+		}
+		method, path, body = "POST", "/auth/mcp/sts-keys", reqBody
 	case "list_sts_keys":
 		method, path = "GET", "/auth/mcp/sts-keys"
 	case "revoke_sts_key":
@@ -414,9 +592,37 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 		return string(b), nil
 
 	case "compose_listing":
+		if ik := str("idempotency_key"); ik != "" {
+			idemMu.Lock()
+			cached, ok := idemCache["compose_listing:"+ik]
+			idemMu.Unlock()
+			if ok {
+				return cached, nil
+			}
+		}
 		paths, perr := collectMediaPaths(args)
 		if perr != nil {
 			return "", jsonErr("invalid_input", perr.Error(), nil)
+		}
+		latVal, hasLat := args["latitude"]
+		lngVal, hasLng := args["longitude"]
+		if !hasLat || !hasLng || latVal == nil || lngVal == nil {
+			lat, lng, gerr := client.GeocodeAddress(ctx, str("address_line1"), str("city"))
+			if gerr != nil {
+				return "", jsonErr("geocode_failed", "latitude/longitude missing and auto-geocode failed: "+gerr.Error(), nil)
+			}
+			latVal, lngVal = lat, lng
+		}
+		if dry, ok := args["dry_run"].(bool); ok && dry {
+			b, _ := json.Marshal(map[string]any{
+				"dry_run":     true,
+				"valid":       true,
+				"latitude":    latVal,
+				"longitude":   lngVal,
+				"files_count": len(paths),
+				"files":       paths,
+			})
+			return string(b), nil
 		}
 		var keys []string
 		var uploaded []map[string]any
@@ -429,20 +635,14 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 		}
 		payload := map[string]any{}
 		for k, v := range args {
-			if k != "file_paths" && k != "directory" && k != "file_path" {
+			if k != "file_paths" && k != "directory" && k != "file_path" && k != "dry_run" && k != "idempotency_key" {
 				payload[k] = v
 			}
 		}
+		payload["latitude"] = latVal
+		payload["longitude"] = lngVal
 		if len(keys) > 0 {
 			payload["images"] = keys
-		}
-		if payload["latitude"] == nil || payload["longitude"] == nil {
-			lat, lng, gerr := client.GeocodeAddress(ctx, str("address_line1"), str("city"))
-			if gerr != nil {
-				return "", jsonErr("geocode_failed", "latitude/longitude missing and auto-geocode failed: "+gerr.Error(), nil)
-			}
-			payload["latitude"] = lat
-			payload["longitude"] = lng
 		}
 		rawCreate, cerr := cli.Do(ctx, "POST", "/listings", payload, tok)
 		if cerr != nil {
@@ -457,31 +657,110 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 		if cr.Data.ListingID != "" {
 			_, _ = cli.Do(ctx, "POST", "/listings/"+cr.Data.ListingID+"/publish", nil, tok)
 		}
-		b, _ := json.Marshal(map[string]any{"listing_id": cr.Data.ListingID, "published": cr.Data.ListingID != "", "uploaded": uploaded})
+		outObj := map[string]any{"listing_id": cr.Data.ListingID, "published": cr.Data.ListingID != "", "latitude": latVal, "longitude": lngVal, "uploaded": uploaded}
+		if wb := webBaseURL(cfg.WebLoginURL); wb != "" && cr.Data.ListingID != "" {
+			outObj["web_url"] = wb + "/listings/" + cr.Data.ListingID
+		}
+		b, _ := json.Marshal(outObj)
+		if ik := str("idempotency_key"); ik != "" {
+			idemMu.Lock()
+			idemCache["compose_listing:"+ik] = string(b)
+			idemMu.Unlock()
+		}
 		return string(b), nil
 
 	case "search_listings":
 		method, path = "GET", "/search/listings"+client.BuildQuery(map[string]any{
 			"q": args["q"], "city": args["city"], "locality": args["locality"], "region": args["region"],
 			"property_type": args["property_type"], "rent_min": args["rent_min"], "rent_max": args["rent_max"],
+			"bedrooms_min": args["bedrooms_min"], "furnishing": args["furnishing"], "available_from": args["available_from"], "pets": args["pets"],
 			"sort": args["sort"], "limit": args["limit"], "cursor": args["cursor"], "user_search": "true",
 		})
+	case "nearby_listings":
+		method, path = "GET", "/search/listings"+client.BuildQuery(map[string]any{
+			"lat": args["lat"], "lng": args["lng"], "limit": args["limit"],
+			"property_type": args["property_type"], "rent_max": args["rent_max"], "sort": "distance",
+		})
+	case "list_localities":
+		country := strings.ToLower(strings.TrimSpace(str("country")))
+		if country == "" {
+			country = "india"
+		}
+		state := strings.TrimSpace(str("state"))
+		city := strings.TrimSpace(str("city"))
+		if state != "" && city != "" {
+			method, path = "GET", "/search/places/"+url.PathEscape(country)+"/"+url.PathEscape(state)+"/"+url.PathEscape(city)
+		} else if state != "" {
+			method, path = "GET", "/search/places/"+url.PathEscape(country)+"/"+url.PathEscape(state)
+		} else {
+			method, path = "GET", "/search/places/"+url.PathEscape(country)
+		}
 	case "get_listing":
 		method, path = "GET", "/listings/"+str("id")
 	case "my_listings":
 		method, path = "GET", "/listings"
 	case "create_listing":
-		if args["latitude"] == nil || args["longitude"] == nil {
+		if ik := str("idempotency_key"); ik != "" {
+			idemMu.Lock()
+			cached, ok := idemCache["create_listing:"+ik]
+			idemMu.Unlock()
+			if ok {
+				return cached, nil
+			}
+		}
+		payload := map[string]any{}
+		for k, v := range args {
+			if k != "idempotency_key" {
+				payload[k] = v
+			}
+		}
+		if payload["latitude"] == nil || payload["longitude"] == nil {
 			lat, lng, gerr := client.GeocodeAddress(ctx, str("address_line1"), str("city"))
 			if gerr != nil {
 				return "", jsonErr("geocode_failed", "latitude/longitude missing and auto-geocode failed: "+gerr.Error(), nil)
 			}
-			args["latitude"] = lat
-			args["longitude"] = lng
+			payload["latitude"] = lat
+			payload["longitude"] = lng
 		}
-		method, path, body = "POST", "/listings", args
+		raw, cerr := cli.Do(ctx, "POST", "/listings", payload, tok)
+		if cerr != nil {
+			return "", jsonErr("api_error", cerr.Error(), nil)
+		}
+		if ik := str("idempotency_key"); ik != "" {
+			idemMu.Lock()
+			idemCache["create_listing:"+ik] = string(raw)
+			idemMu.Unlock()
+		}
+		return string(raw), nil
+	case "duplicate_listing":
+		raw, err := cli.Do(ctx, "GET", "/listings/"+str("id"), nil, tok)
+		if err != nil {
+			return "", jsonErr("api_error", err.Error(), nil)
+		}
+		var env struct {
+			Data map[string]any `json:"data"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		src := env.Data
+		if src == nil {
+			return "", jsonErr("not_found", "source listing not found", nil)
+		}
+		clone := map[string]any{}
+		for _, k := range []string{"name", "description", "property_type", "rent_amount", "deposit", "rent_period", "city", "address_line1", "latitude", "longitude", "bedrooms", "bathrooms", "area_sqft", "furnishing", "amenities", "images"} {
+			if v, ok := src[k]; ok && v != nil {
+				clone[k] = v
+			}
+		}
+		if patch, ok := args["patch"].(map[string]any); ok {
+			for k, v := range patch {
+				clone[k] = v
+			}
+		}
+		method, path, body = "POST", "/listings", clone
+	case "update_images":
+		method, path, body = "PATCH", "/listings/"+str("id"), map[string]any{"images": args["images"]}
 	case "update_listing":
-		method, path, body = "PUT", "/listings/"+str("id"), args["patch"]
+		method, path, body = "PATCH", "/listings/"+str("id"), args["patch"]
 	case "publish_listing":
 		method, path = "POST", "/listings/"+str("id")+"/publish"
 	case "pause_listing":
@@ -523,7 +802,7 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 		if imgs, ok := d["images"].([]any); ok {
 			imgCount = len(imgs)
 		}
-		b, _ := json.Marshal(map[string]any{
+		prevObj := map[string]any{
 			"id":            d["id"],
 			"name":          d["name"],
 			"rent_amount":   d["rent_amount"],
@@ -533,10 +812,42 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 			"longitude":     d["longitude"],
 			"images_count":  imgCount,
 			"status":        d["status"],
+		}
+		if wb := webBaseURL(cfg.WebLoginURL); wb != "" {
+			prevObj["web_url"] = wb + "/listings/" + idStr("id")
+		}
+		b, _ := json.Marshal(prevObj)
+		return string(b), nil
+
+	case "get_availability":
+		lid := idStr("listing_id")
+		rawL, err := cli.Do(ctx, "GET", "/listings/"+lid, nil, tok)
+		if err != nil {
+			return "", jsonErr("api_error", err.Error(), nil)
+		}
+		var lEnv struct {
+			Data map[string]any `json:"data"`
+		}
+		_ = json.Unmarshal(rawL, &lEnv)
+		isBooked, _ := lEnv.Data["is_booked"].(bool)
+		statusStr := fmt.Sprintf("%v", lEnv.Data["status"])
+		b, _ := json.Marshal(map[string]any{
+			"listing_id": lid,
+			"available":  !isBooked && statusStr != "paused",
+			"is_booked":  isBooked,
+			"status":     statusStr,
 		})
 		return string(b), nil
 
 	case "create_booking", "compose_booking":
+		if ik := str("idempotency_key"); ik != "" {
+			idemMu.Lock()
+			cached, ok := idemCache["booking:"+ik]
+			idemMu.Unlock()
+			if ok {
+				return cached, nil
+			}
+		}
 		payload := map[string]any{
 			"listing_id":  args["listing_id"],
 			"rent_amount": fmt.Sprintf("%v", args["rent_amount"]),
@@ -546,7 +857,16 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 		if note := str("special_instructions"); note != "" {
 			payload["special_instructions"] = note
 		}
-		method, path, body = "POST", "/booking", payload
+		raw, cerr := cli.Do(ctx, "POST", "/booking", payload, tok)
+		if cerr != nil {
+			return "", jsonErr("api_error", cerr.Error(), nil)
+		}
+		if ik := str("idempotency_key"); ik != "" {
+			idemMu.Lock()
+			idemCache["booking:"+ik] = string(raw)
+			idemMu.Unlock()
+		}
+		return string(raw), nil
 	case "list_bookings_by_range":
 		raw, err := cli.Do(ctx, "GET", "/booking", nil, tok)
 		if err != nil {
@@ -596,6 +916,32 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 	case "cancel_booking":
 		method, path = "PATCH", "/booking/"+idStr("id")+"/cancel"
 
+	case "unread_count":
+		rawC, _ := cli.Do(ctx, "GET", "/chat/conversations/count", nil, tok)
+		rawN, _ := cli.Do(ctx, "GET", "/notifications", nil, tok)
+		var cEnv, nEnv map[string]any
+		_ = json.Unmarshal(rawC, &cEnv)
+		_ = json.Unmarshal(rawN, &nEnv)
+		b, _ := json.Marshal(map[string]any{"conversations": cEnv["data"], "notifications": nEnv["data"]})
+		return string(b), nil
+	case "search_messages":
+		rawM, err := cli.Do(ctx, "GET", "/chat/conversations/"+idStr("conversation_id")+"/messages", nil, tok)
+		if err != nil {
+			return "", jsonErr("api_error", err.Error(), nil)
+		}
+		var mEnv struct {
+			Data []map[string]any `json:"data"`
+		}
+		_ = json.Unmarshal(rawM, &mEnv)
+		q := strings.ToLower(strings.TrimSpace(str("q")))
+		matched := make([]map[string]any, 0)
+		for _, m := range mEnv.Data {
+			if strings.Contains(strings.ToLower(fmt.Sprintf("%v", m["body"])), q) {
+				matched = append(matched, m)
+			}
+		}
+		b, _ := json.Marshal(map[string]any{"messages": matched, "count": len(matched)})
+		return string(b), nil
 	case "list_conversations":
 		method, path = "GET", "/chat/conversations"
 	case "list_messages":
@@ -680,12 +1026,17 @@ func handleRPC(ctx context.Context, cfg config.Config, cli *client.HemelinClient
 				},
 			}
 		}
+		resObj := map[string]any{
+			"content": []map[string]any{{"type": "text", "text": text}},
+		}
+		var parsed any
+		if json.Unmarshal([]byte(text), &parsed) == nil {
+			resObj["structuredContent"] = parsed
+		}
 		return &rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result: map[string]any{
-				"content": []map[string]any{{"type": "text", "text": text}},
-			},
+			Result:  resObj,
 		}
 	default:
 		return &rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "method not found: " + req.Method}}

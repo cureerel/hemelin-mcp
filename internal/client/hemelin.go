@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -118,6 +119,33 @@ func (c *HemelinClient) ClearSession() {
 	}
 }
 
+func (c *HemelinClient) SessionInfo() (hasSTS bool, accessExpiresAt time.Time) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.stsKey != "", c.accessExpiresAt
+}
+
+func UserIDFromJWT(tok string) string {
+	parts := strings.Split(tok, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims map[string]any
+	if json.Unmarshal(payload, &claims) != nil {
+		return ""
+	}
+	for _, k := range []string{"user_id", "sub", "id"} {
+		if v, ok := claims[k]; ok && v != nil {
+			return fmt.Sprintf("%v", v)
+		}
+	}
+	return ""
+}
+
 func (c *HemelinClient) GetToken() (stsKey, accessToken string) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -223,19 +251,27 @@ func (c *HemelinClient) ResolveObjectURL(ctx context.Context, key, bearerToken s
 	if strings.HasPrefix(key, "http://") || strings.HasPrefix(key, "https://") {
 		return key
 	}
+	if su := strings.TrimRight(os.Getenv("STORAGE_URL"), "/"); su != "" {
+		return su + "/" + strings.TrimLeft(key, "/")
+	}
 	raw, err := c.Do(ctx, "GET", "/storage/object?key="+url.QueryEscape(key), nil, bearerToken)
-	if err != nil {
-		return ""
+	if err == nil {
+		var env struct {
+			URL  string `json:"url"`
+			Data struct {
+				URL string `json:"url"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(raw, &env) == nil {
+			if env.Data.URL != "" {
+				return env.Data.URL
+			}
+			if env.URL != "" {
+				return env.URL
+			}
+		}
 	}
-	var env struct {
-		Data struct {
-			URL string `json:"url"`
-		} `json:"data"`
-	}
-	if json.Unmarshal(raw, &env) == nil {
-		return env.Data.URL
-	}
-	return ""
+	return c.baseURL + "/storage/object?key=" + url.QueryEscape(key)
 }
 
 func (c *HemelinClient) UploadFile(ctx context.Context, bearerToken, storagePath, contentType string, data []byte) (string, string, error) {
