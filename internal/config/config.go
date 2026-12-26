@@ -56,4 +56,5 @@ func loadDotEnv(path string) {
 			_ = os.Setenv(k, v)
 		}
 	}
+	_ = sc.Err()
 }

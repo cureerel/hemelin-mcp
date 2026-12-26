@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/cureerel/hemelin-mcp/internal/client"
 	"github.com/cureerel/hemelin-mcp/internal/config"
@@ -139,9 +142,48 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 
 	switch name {
 	case "mcp_web_login":
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return "", err
+		}
+		cbURL := fmt.Sprintf("http://%s/callback", ln.Addr().String())
+		srv := &http.Server{}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+			sts := strings.TrimSpace(r.URL.Query().Get("sts_key"))
+			if sts == "" && r.Method == http.MethodPost {
+				var body struct {
+					STSKey string `json:"sts_key"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				sts = strings.TrimSpace(body.STSKey)
+			}
+			if sts == "" {
+				http.Error(w, "missing sts_key", http.StatusBadRequest)
+				return
+			}
+			if _, exErr := cli.ExchangeSTS(context.Background(), sts); exErr != nil {
+				http.Error(w, "failed to verify sts_key: "+exErr.Error(), http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><body style="font-family:sans-serif;text-align:center;padding:48px"><h2>Hemelin Agent Authorized</h2><p>Your STS key was received and activated. You may close this window.</p></body></html>`))
+			go func() {
+				time.Sleep(500 * time.Millisecond)
+				_ = srv.Shutdown(context.Background())
+			}()
+		})
+		srv.Handler = mux
+		go func() {
+			_ = srv.Serve(ln)
+			time.AfterFunc(10*time.Minute, func() { _ = srv.Close() })
+		}()
+
+		loginURL := cfg.WebLoginURL + "?callback=" + url.QueryEscape(cbURL)
 		b, _ := json.Marshal(map[string]any{
-			"web_login_url": cfg.WebLoginURL,
-			"instructions":  "Open web_login_url in your browser, sign in as a Hemelin user, generate an STS key (hm_sts_...), and pass it to mcp_exchange_sts.",
+			"web_login_url": loginURL,
+			"callback_url":  cbURL,
+			"instructions":  "Open web_login_url in the browser. After the user signs in and chooses an expiry, the browser redirects to callback_url and automatically authenticates this MCP session.",
 		})
 		return string(b), nil
 	case "mcp_login":
@@ -390,5 +432,8 @@ func main() {
 		if resp != nil {
 			_ = enc.Encode(resp)
 		}
+	}
+	if err := sc.Err(); err != nil {
+		log.Printf("stdin scanner error: %v", err)
 	}
 }
