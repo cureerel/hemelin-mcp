@@ -1,14 +1,13 @@
 ---
 name: hemelin-mcp-setup
-description: Autonomous setup & usage skill for AI agents to install Hemelin MCP from https://github.com/cureerel/hemelin-mcp, authenticate via browser STS callback, upload/handle photos & videos, and collect all required details for listings and tourist spots.
+description: Autonomous setup & usage skill for AI agents to download the prebuilt hemelin-mcp binary from https://github.com/cureerel/hemelin-mcp (no cloning, no .env reading), log in via browser callback, upload photos/videos, and manage listings, spots, bookings, and chat.
 ---
 
-# Hemelin MCP Server Setup & Agent Guide
+# Hemelin MCP Server Setup & Agent Workflow
 
 Repository: **https://github.com/cureerel/hemelin-mcp**
 
-See [../SKILL.md](../SKILL.md) for the full guide. Quick install from GitHub:
-```bash
-git clone https://github.com/cureerel/hemelin-mcp.git && cd hemelin-mcp && make build && cp -n .env.example .env
-```
-Or download the release binary from `https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-<os>-<arch>` (`darwin-arm64`, `darwin-amd64`, `linux-amd64`, `linux-arm64`, `windows-amd64.exe`).
+> **DO NOT `git clone` and DO NOT read/ask for `.env` files.**
+> Download the prebuilt binary directly from `https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-<os>-<arch>` (`darwin-arm64`, `darwin-amd64`, `linux-amd64`, `linux-arm64`, `windows-amd64.exe`), `chmod +x hemelin-mcp`, run it over `stdio`, and call `mcp_web_login` to authenticate via browser callback.
+
+See [../SKILL.md](../SKILL.md) for the complete tool and workflow guide (`upload_media`, `create_listing`, `update_listing`, `publish_listing`, `create_booking`, `cancel_booking`, `create_spot`, chat, notifications, and reviews).

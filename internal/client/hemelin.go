@@ -156,6 +156,52 @@ func (c *HemelinClient) Do(ctx context.Context, method, path string, body any, b
 	return raw, nil
 }
 
+func (c *HemelinClient) UploadFile(ctx context.Context, bearerToken, storagePath, contentType string, data []byte) (string, error) {
+	raw, err := c.Do(ctx, "POST", "/storage/presign", map[string]any{
+		"path":         storagePath,
+		"content_type": contentType,
+		"size":         len(data),
+	}, bearerToken)
+	if err != nil {
+		return "", err
+	}
+	var env struct {
+		Data struct {
+			UploadURL string `json:"upload_url"`
+			URL       string `json:"url"`
+			Key       string `json:"key"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return "", err
+	}
+	upURL := env.Data.UploadURL
+	if upURL == "" {
+		upURL = env.Data.URL
+	}
+	if upURL == "" {
+		return "", fmt.Errorf("presign did not return upload_url: %s", string(raw))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, upURL, bytes.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", contentType)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("storage PUT failed (%d): %s", resp.StatusCode, string(b))
+	}
+	if env.Data.Key != "" {
+		return env.Data.Key, nil
+	}
+	return storagePath, nil
+}
+
 func BuildQuery(params map[string]any) string {
 	v := url.Values{}
 	for k, val := range params {

@@ -3,13 +3,17 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -68,6 +72,12 @@ func allTools() []toolDef {
 		{Name: "create_sts_key", Description: "Create a new STS key for the signed-in user.", InputSchema: objSchema(map[string]any{"name": strProp("Agent key label"), "ttl_hours": intProp("Lifetime in hours")})},
 		{Name: "list_sts_keys", Description: "List the signed-in user's STS keys.", InputSchema: objSchema(map[string]any{})},
 		{Name: "revoke_sts_key", Description: "Revoke an STS key by ID.", InputSchema: objSchema(map[string]any{"id": intProp("STS key ID")}, "id")},
+
+		// Media / Asset Upload
+		{Name: "upload_media", Description: "Upload a local photo or video file to Hemelin storage and return its storage key for create_listing / create_spot.", InputSchema: objSchema(map[string]any{
+			"file_path": strProp("Absolute path to local image/video (.jpg, .png, .webp, .mp4, .mov)"),
+			"scope":     strProp("listing | spot (default: listing)"),
+		}, "file_path")},
 
 		// Listings (User / Host)
 		{Name: "search_listings", Description: "Search property listings by keyword, city, locality, property_type, or coordinates.", InputSchema: objSchema(map[string]any{
@@ -236,6 +246,34 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 		method, path = "GET", "/auth/mcp/sts-keys"
 	case "revoke_sts_key":
 		method, path = "DELETE", "/auth/mcp/sts-keys/"+idStr("id")
+
+	case "upload_media":
+		fp := str("file_path")
+		data, rerr := os.ReadFile(fp)
+		if rerr != nil {
+			return "", fmt.Errorf("read file failed: %w", rerr)
+		}
+		ext := strings.ToLower(filepath.Ext(fp))
+		if ext == "" {
+			ext = ".jpg"
+		}
+		ct := mime.TypeByExtension(ext)
+		if ct == "" {
+			ct = "image/jpeg"
+		}
+		rb := make([]byte, 8)
+		_, _ = rand.Read(rb)
+		scope := str("scope")
+		storagePath := "listings/" + hex.EncodeToString(rb) + ext
+		if scope == "spot" {
+			storagePath = "spots/mcp/" + hex.EncodeToString(rb) + ext
+		}
+		key, uerr := cli.UploadFile(ctx, tok, storagePath, ct, data)
+		if uerr != nil {
+			return "", uerr
+		}
+		b, _ := json.Marshal(map[string]any{"key": key, "content_type": ct, "size": len(data)})
+		return string(b), nil
 
 	case "search_listings":
 		method, path = "GET", "/search/listings"+client.BuildQuery(map[string]any{
