@@ -312,7 +312,7 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 		b, _ := json.Marshal(map[string]any{
 			"web_login_url": loginURL,
 			"callback_url":  cb,
-			"instructions":  "Open web_login_url in the browser. After signing in and selecting an expiry, the browser sends the STS key to callback_url and activates this session.",
+			"instructions":  "Do NOT try to open a browser yourself. Give web_login_url to the user as a clickable link. When the user opens it (logging in first if needed) and clicks Authorize, the page POSTs the STS key to callback_url and activates this session automatically.",
 		})
 		return string(b), nil
 	case "mcp_login":

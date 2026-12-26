@@ -55,8 +55,8 @@ If any tool returns `{"error":"auth_required","login_url":"..."}`, call `mcp_web
 ```json
 { "name": "mcp_web_login", "arguments": {} }
 ```
-It reuses a single local callback server per process and returns `web_login_url`. Tell the user:
-> "Please open this link in your browser, log in, choose an expiry (1h–24h), and click **Authorize & Return to Agent**: `<web_login_url>`"
+It reuses a single local callback server per process and returns `web_login_url`. **Do NOT try to open a browser yourself** — send the clickable `web_login_url` to the user:
+> "Please open this link in your browser (sign in first if needed), choose an expiry (1h–24h), and click **Authorize & Return to Agent**: `<web_login_url>`"
 
 Once they click **Authorize & Return to Agent**, the browser POSTs the STS key to the local callback and activates your session automatically. If the callback is unreachable, the page shows the `hm_sts_...` key on screen—pass it to `mcp_exchange_sts`.
 
