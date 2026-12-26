@@ -148,6 +148,11 @@ func allTools() []toolDef {
 			"directory":  strProp("Directory containing images/videos to upload"),
 			"scope":      strProp("listing | spot (default: listing)"),
 		})},
+		{Name: "batch_upload_media", Description: "Alias for upload_media with file_paths[] or directory; returns keys AND public URLs.", InputSchema: objSchema(map[string]any{
+			"file_paths": arrStrProp("Array of local file paths"),
+			"directory":  strProp("Directory containing images/videos to upload"),
+			"scope":      strProp("listing | spot (default: listing)"),
+		})},
 		{Name: "compose_listing", Description: "One-shot tool: uploads file_paths[] or directory, auto-geocodes if lat/lng omitted, creates the listing, and publishes it.", InputSchema: objSchema(map[string]any{
 			"name": strProp("Title"), "description": strProp("Description"), "property_type": strProp("apartment|house|room|pg|studio|villa|commercial|plot"),
 			"rent_amount": numProp("Rent amount"), "city": strProp("City"), "address_line1": strProp("Street address"),
@@ -164,6 +169,7 @@ func allTools() []toolDef {
 			"sort": strProp("latest|rent_asc|rent_desc|distance"), "limit": intProp("Page size"), "cursor": strProp("Next page cursor"),
 		})},
 		{Name: "get_listing", Description: "Get details for a property listing by ID.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id")},
+		{Name: "preview_listing", Description: "Return a concise summary (name, rent, images_count, geocode, status) for a listing before publishing.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id")},
 		{Name: "my_listings", Description: "List properties created by the signed-in user.", InputSchema: objSchema(map[string]any{})},
 		{Name: "create_listing", Description: "Create a new property listing draft (auto-geocodes lat/lng from address_line1+city if omitted).", InputSchema: objSchema(map[string]any{
 			"name": strProp("Title"), "description": strProp("Description"), "property_type": strProp("Property type slug"),
@@ -200,11 +206,20 @@ func allTools() []toolDef {
 		}, "id", "reason")},
 
 		// Bookings (unified string IDs, numeric money)
-		{Name: "create_booking", Description: "Request a booking for a listing.", InputSchema: objSchema(map[string]any{
+		{Name: "create_booking", Description: "Request a booking for a listing (use ask -> match -> confirm flow).", InputSchema: objSchema(map[string]any{
 			"listing_id": strProp("Listing ID"), "rent_amount": numProp("Rent amount"), "deposit": numProp("Deposit"), "start_date": strProp("YYYY-MM-DD"),
 		}, "listing_id", "rent_amount", "deposit", "start_date")},
+		{Name: "compose_booking", Description: "Submit a confirmed booking with optional special_instructions.", InputSchema: objSchema(map[string]any{
+			"listing_id": strProp("Listing ID"), "rent_amount": numProp("Rent amount"), "deposit": numProp("Deposit"), "start_date": strProp("YYYY-MM-DD"), "special_instructions": strProp("Optional note"),
+		}, "listing_id", "rent_amount", "deposit", "start_date")},
 		{Name: "my_bookings", Description: "List bookings for the signed-in user (as tenant or host).", InputSchema: objSchema(map[string]any{})},
+		{Name: "list_bookings_by_range", Description: "List user bookings overlapping start_date..end_date (YYYY-MM-DD).", InputSchema: objSchema(map[string]any{
+			"start_date": strProp("YYYY-MM-DD"), "end_date": strProp("YYYY-MM-DD"),
+		}, "start_date", "end_date")},
 		{Name: "get_booking", Description: "Get booking details by ID.", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID")}, "id")},
+		{Name: "update_booking_status", Description: "Update booking status: accepted | rejected | completed | cancelled.", InputSchema: objSchema(map[string]any{
+			"id": strProp("Booking ID"), "status": strProp("accepted|rejected|completed|cancelled"), "reason": strProp("Optional reason for rejection"),
+		}, "id", "status")},
 		{Name: "accept_booking", Description: "Accept a pending booking (host).", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID")}, "id")},
 		{Name: "reject_booking", Description: "Reject a pending booking (host).", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID"), "reason": strProp("Reason")}, "id", "reason")},
 		{Name: "complete_booking", Description: "Mark a booking completed.", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID")}, "id")},
@@ -226,6 +241,9 @@ func allTools() []toolDef {
 			"target_type": strProp("listing|host|user|spot"), "target_id": strProp("Target ID"), "overall_rating": numProp("1-5"), "comment": strProp("Comment"),
 			"criteria": map[string]any{"type": "array", "description": "Array of {key, rating}"},
 		}, "target_type", "target_id", "overall_rating")},
+		{Name: "rate_listing", Description: "Submit a 1-5 rating and optional comment for a listing.", InputSchema: objSchema(map[string]any{
+			"listing_id": strProp("Listing ID"), "rating": numProp("1-5"), "comment": strProp("Optional comment"),
+		}, "listing_id", "rating")},
 		{Name: "places_overview", Description: "Get countries, cities, and property types overview.", InputSchema: objSchema(map[string]any{})},
 	}
 }
@@ -380,7 +398,7 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 	case "revoke_sts_key":
 		method, path = "DELETE", "/auth/mcp/sts-keys/"+idStr("id")
 
-	case "upload_media":
+	case "upload_media", "batch_upload_media":
 		paths, perr := collectMediaPaths(args)
 		if perr != nil {
 			return "", jsonErr("invalid_input", perr.Error(), nil)
@@ -488,12 +506,82 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 	case "report_spot":
 		method, path, body = "POST", "/spots/"+str("id")+"/report", map[string]any{"reason": args["reason"], "details": args["details"]}
 
-	case "create_booking":
-		method, path, body = "POST", "/booking", map[string]any{
+	case "preview_listing":
+		raw, err := cli.Do(ctx, "GET", "/listings/"+idStr("id"), nil, tok)
+		if err != nil {
+			return "", jsonErr("api_error", err.Error(), nil)
+		}
+		var env struct {
+			Data map[string]any `json:"data"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		d := env.Data
+		if d == nil {
+			return string(raw), nil
+		}
+		imgCount := 0
+		if imgs, ok := d["images"].([]any); ok {
+			imgCount = len(imgs)
+		}
+		b, _ := json.Marshal(map[string]any{
+			"id":            d["id"],
+			"name":          d["name"],
+			"rent_amount":   d["rent_amount"],
+			"city":          d["city"],
+			"address_line1": d["address_line1"],
+			"latitude":      d["latitude"],
+			"longitude":     d["longitude"],
+			"images_count":  imgCount,
+			"status":        d["status"],
+		})
+		return string(b), nil
+
+	case "create_booking", "compose_booking":
+		payload := map[string]any{
 			"listing_id":  args["listing_id"],
 			"rent_amount": fmt.Sprintf("%v", args["rent_amount"]),
 			"deposit":     fmt.Sprintf("%v", args["deposit"]),
 			"start_date":  args["start_date"],
+		}
+		if note := str("special_instructions"); note != "" {
+			payload["special_instructions"] = note
+		}
+		method, path, body = "POST", "/booking", payload
+	case "list_bookings_by_range":
+		raw, err := cli.Do(ctx, "GET", "/booking", nil, tok)
+		if err != nil {
+			return "", jsonErr("api_error", err.Error(), nil)
+		}
+		var env struct {
+			Data []map[string]any `json:"data"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		from, to := str("start_date"), str("end_date")
+		matched := make([]map[string]any, 0)
+		for _, item := range env.Data {
+			sd := fmt.Sprintf("%v", item["start_date"])
+			if len(sd) >= 10 {
+				sd = sd[:10]
+			}
+			if (from == "" || sd >= from) && (to == "" || sd <= to) {
+				matched = append(matched, item)
+			}
+		}
+		b, _ := json.Marshal(map[string]any{"bookings": matched, "count": len(matched)})
+		return string(b), nil
+	case "update_booking_status":
+		id := idStr("id")
+		switch strings.ToLower(str("status")) {
+		case "accepted":
+			method, path = "POST", "/booking/"+id+"/accept"
+		case "rejected":
+			method, path, body = "POST", "/booking/"+id+"/reject", map[string]any{"reason": args["reason"]}
+		case "completed":
+			method, path = "POST", "/booking/"+id+"/complete"
+		case "cancelled", "canceled":
+			method, path = "PATCH", "/booking/"+id+"/cancel"
+		default:
+			return "", jsonErr("invalid_status", "status must be accepted|rejected|completed|cancelled", nil)
 		}
 	case "my_bookings":
 		method, path = "GET", "/booking"
@@ -529,6 +617,13 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 		method, path = "GET", "/ratings/"+str("target_type")+"/"+str("target_id")
 	case "submit_review":
 		method, path, body = "POST", "/ratings", args
+	case "rate_listing":
+		method, path, body = "POST", "/ratings", map[string]any{
+			"target_type":    "listing",
+			"target_id":      idStr("listing_id"),
+			"overall_rating": args["rating"],
+			"comment":        str("comment"),
+		}
 	case "places_overview":
 		method, path = "GET", "/search/places"
 

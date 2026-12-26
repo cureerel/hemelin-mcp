@@ -96,8 +96,10 @@ Response returns each uploaded item with `{ "key": "listings/abc123.jpg", "url":
    - `description`
    - `property_type` (`apartment`, `house`, `room`, `pg`, `studio`, `villa`, `commercial`, `plot`)
    - `rent_amount` (number)
-   - `city`, `address_line1` (`latitude` & `longitude` are optional — auto-geocoded from address if omitted)
+   - `city`, `address_line1`
+   - **Geocoding (Very Important):** `latitude` and `longitude` are required for map & nearby search visibility. `compose_listing` and `create_listing` auto-geocode from `address_line1` + `city` if omitted. If geocoding returns `geocode_failed` or inaccurate coordinates, ask the user for `latitude` and `longitude` and pass them explicitly.
    - Optional: `deposit` (number), `rent_period` (`month`/`day`), `bedrooms`, `bathrooms`, `area_sqft`, `furnishing`, `amenities`, `images`
+   - Use `preview_listing` (`id`) to show a short draft summary (`name`, `rent`, `images_count`, `geocode`) before publishing if using `create_listing` + `publish_listing`.
 2. Or call `create_listing` directly with pre-uploaded `images` keys, then call `publish_listing` with the returned `listing_id`:
 ```json
 {
@@ -135,30 +137,30 @@ Response returns each uploaded item with `{ "key": "listings/abc123.jpg", "url":
 
 ---
 
-## Step 6 — Create & Manage Bookings
-- Request a booking (IDs are strings, money values are numbers):
+## Step 6 — Create & Manage Bookings (Ask → Match → Confirm)
+1. **Ask** the user for `listing_id`, `rent_amount`, `deposit`, and `start_date` (`YYYY-MM-DD`).
+2. **Match:** Call `get_listing` (or `search_listings` / `my_listings`) and show the matching listing (`name`, `rent_amount`, `address`).
+3. **Confirm:** Ask the user to confirm (`yes/no`) before calling `create_booking` or `compose_booking`:
 ```json
 {
-  "name": "create_booking",
+  "name": "compose_booking",
   "arguments": {
     "listing_id": "<listing_id>",
     "rent_amount": 15000,
     "deposit": 30000,
-    "start_date": "2026-01-10"
+    "start_date": "2026-01-10",
+    "special_instructions": "Arriving at 2 PM"
   }
 }
 ```
-- List my bookings: `{ "name": "my_bookings", "arguments": {} }`
-- Host accept: `{ "name": "accept_booking", "arguments": { "id": "12" } }`
-- Host reject: `{ "name": "reject_booking", "arguments": { "id": "12", "reason": "Not available" } }`
-- Complete: `{ "name": "complete_booking", "arguments": { "id": "12" } }`
-- Cancel: `{ "name": "cancel_booking", "arguments": { "id": "12" } }`
+- List my bookings: `{ "name": "my_bookings", "arguments": {} }` (or `list_bookings_by_range` with `start_date`, `end_date`)
+- Update status: `update_booking_status` (`id`, `status`: `accepted` | `rejected` | `completed` | `cancelled`, optional `reason`), or `accept_booking` / `reject_booking` / `complete_booking` / `cancel_booking`.
 
 ---
 
-## Step 7 — Search, Tourist Spots, Chat & Reviews
-- Search listings: `search_listings` (`q`, `city`, `locality`, `region`, `property_type`, `rent_min`, `rent_max`, `sort`, `limit`, `cursor`)
-- Search spots: `search_spots` (`q`, `category`, `lat`, `lng`, `radius_km`), `nearby_spots`, `get_spot`
+## Step 7 — Search (Explicit Empty Results), Tourist Spots, Chat & Reviews
+- Search listings: `search_listings` (`q`, `city`, `locality`, `region`, `property_type`, `rent_min`, `rent_max`, `sort`, `limit`, `cursor`) — returns `items: []` when nothing matches.
+- Search spots: `search_spots` (`q`, `category`, `lat`, `lng`, `radius_km`), `nearby_spots`, `get_spot` — returns `[]` when nothing matches.
 - Create spot: `create_spot` (`name`, `category`, `description`, `city`, `latitude`, `longitude`, `photos`, `cover_photo_key`) → then `submit_spot` (`id`).
 - Chat: `list_conversations` → `list_messages` → `send_message`.
-- Reviews: `get_rating_config` → `submit_review`.
+- Reviews: `rate_listing` (`listing_id`, `rating`, `comment`) or `get_rating_config` → `submit_review`.

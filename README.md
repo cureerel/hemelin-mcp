@@ -32,6 +32,6 @@ Add `./hemelin-mcp` to your MCP client (`mcpServers`):
 ```
 *(Optional env vars if targeting production instead of localhost: `HEMELIN_API_URL=https://hemelinapi.cureerel.com`, `WEB_LOGIN_URL=https://hemelin.cureerel.com/mcp/auth`.)*
 
-Read [SKILL.md](./SKILL.md) for exact JSON examples for `compose_listing`, batch `upload_media`, `create_listing`, `publish_listing`, `update_listing`, `search_listings` (with pagination & price filters), `search_spots`, `create_booking`, `cancel_booking`, `create_spot`, and chat. Sessions persist across restarts in `~/.hemelin/session.json`.
+Read [SKILL.md](./SKILL.md) for exact JSON examples for `compose_listing` (auto-geocodes `address_line1` + `city`, or pass `latitude`/`longitude` directly — geocoding is required for map/nearby search), `preview_listing`, `batch_upload_media`, `search_listings`, `search_spots`, `compose_booking` / `create_booking` (ask → match → confirm), `list_bookings_by_range`, `update_booking_status`, `rate_listing`, `create_spot`, and chat. Sessions persist across restarts in `~/.hemelin/session.json`.
 
 *(Building or self-hosting from source? See [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md).)*
