@@ -61,10 +61,11 @@ Authorization: Bearer <hm_sts_key>
 (or `X-Hemelin-STS-Key: <hm_sts_key>`).
 
 ## 4. Authenticate & Manage STS Keys
-1. If you do not yet have an `sts_key`, call tool `mcp_login` with `{ "email": "...", "password": "...", "agent_name": "My Agent", "ttl_hours": 720 }`.
-   - This calls `POST /auth/mcp/login`, sets the active session token, and returns a persistent `sts_key` (`hm_sts_...`).
-   - Save that `sts_key` into `HEMELIN_STS_KEY` in `.env` so future sessions authenticate automatically via `POST /auth/mcp/sts/exchange`.
-2. Manage keys anytime with:
+1. Authenticated tools **require a valid user login** — without logging in, protected calls will fail.
+2. Call tool `mcp_login` with `{ "email": "...", "password": "...", "agent_name": "My Agent", "ttl_hours": 2 }`.
+   - This calls `POST /auth/mcp/login`, sets the active session token, and returns a short-lived `sts_key` (`hm_sts_...`, default 2h, max 24h).
+   - Once the STS key expires, the session is cleared and the user must log in again via `mcp_login`.
+3. Manage keys anytime with:
    - `create_sts_key` (`POST /auth/mcp/sts-keys`)
    - `list_sts_keys` (`GET /auth/mcp/sts-keys`)
    - `revoke_sts_key` (`DELETE /auth/mcp/sts-keys/:id`)

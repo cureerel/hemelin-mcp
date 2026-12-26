@@ -17,9 +17,10 @@ type HemelinClient struct {
 	baseURL string
 	http    *http.Client
 
-	mu          sync.RWMutex
-	accessToken string
-	stsKey      string
+	mu              sync.RWMutex
+	accessToken     string
+	accessExpiresAt time.Time
+	stsKey          string
 }
 
 func New(baseURL, defaultSTSKey string) *HemelinClient {
@@ -30,7 +31,7 @@ func New(baseURL, defaultSTSKey string) *HemelinClient {
 	}
 }
 
-func (c *HemelinClient) SetSession(stsKey, accessToken string) {
+func (c *HemelinClient) SetSession(stsKey, accessToken string, expiresAt ...time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if stsKey != "" {
@@ -38,12 +39,28 @@ func (c *HemelinClient) SetSession(stsKey, accessToken string) {
 	}
 	if accessToken != "" {
 		c.accessToken = accessToken
+		if len(expiresAt) > 0 && !expiresAt[0].IsZero() {
+			c.accessExpiresAt = expiresAt[0]
+		} else {
+			c.accessExpiresAt = time.Now().UTC().Add(15 * time.Minute)
+		}
 	}
+}
+
+func (c *HemelinClient) ClearSession() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.accessToken = ""
+	c.accessExpiresAt = time.Time{}
+	c.stsKey = ""
 }
 
 func (c *HemelinClient) GetToken() (stsKey, accessToken string) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if !c.accessExpiresAt.IsZero() && time.Now().UTC().After(c.accessExpiresAt) {
+		return c.stsKey, ""
+	}
 	return c.stsKey, c.accessToken
 }
 
@@ -60,18 +77,23 @@ func (c *HemelinClient) ExchangeSTS(ctx context.Context, stsKey string) (map[str
 	}
 	if err := json.Unmarshal(raw, &resp); err == nil && resp.Data != nil {
 		if tok, ok := resp.Data["access_token"].(string); ok && tok != "" {
-			c.SetSession(stsKey, tok)
+			var exp time.Time
+			if expStr, ok := resp.Data["expires_at"].(string); ok {
+				exp, _ = time.Parse(time.RFC3339, expStr)
+			}
+			c.SetSession(stsKey, tok, exp)
 		}
 		return resp.Data, nil
 	}
 	return nil, fmt.Errorf("unexpected sts exchange response: %s", string(raw))
 }
 
-func (c *HemelinClient) EnsureToken(ctx context.Context, overrideSTS string) (string, error) {
+func (c *HemelinClient) EnsureToken(ctx context.Context, overrideSTS string, requireAuth bool) (string, error) {
 	if strings.HasPrefix(overrideSTS, "hm_sts_") {
 		data, err := c.ExchangeSTS(ctx, overrideSTS)
 		if err != nil {
-			return "", err
+			c.ClearSession()
+			return "", fmt.Errorf("sts_key expired or invalid — user must login again via mcp_login: %w", err)
 		}
 		tok, _ := data["access_token"].(string)
 		return tok, nil
@@ -86,10 +108,14 @@ func (c *HemelinClient) EnsureToken(ctx context.Context, overrideSTS string) (st
 	if sts != "" {
 		data, err := c.ExchangeSTS(ctx, sts)
 		if err != nil {
-			return "", err
+			c.ClearSession()
+			return "", fmt.Errorf("sts_key expired or invalid — user must login again via mcp_login: %w", err)
 		}
 		t, _ := data["access_token"].(string)
 		return t, nil
+	}
+	if requireAuth {
+		return "", fmt.Errorf("authentication required: user must login first via mcp_login")
 	}
 	return "", nil
 }

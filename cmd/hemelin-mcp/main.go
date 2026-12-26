@@ -161,7 +161,18 @@ func callTool(ctx context.Context, cli *client.HemelinClient, name string, args 
 		return string(b), nil
 	}
 
-	tok, err := cli.EnsureToken(ctx, overrideSTS)
+	isPublicRead := map[string]bool{
+		"search_listings":    true,
+		"get_listing":        true,
+		"nearby_spots":       true,
+		"get_spot":           true,
+		"get_rating_config":  true,
+		"get_rating_summary": true,
+		"list_reviews":       true,
+		"places_overview":    true,
+	}[name]
+
+	tok, err := cli.EnsureToken(ctx, overrideSTS, !isPublicRead)
 	if err != nil {
 		return "", err
 	}
