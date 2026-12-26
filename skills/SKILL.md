@@ -50,42 +50,58 @@ Register in `mcpServers`:
 ---
 
 ## Step 2 — Log In (Required Before Creating/Updating Anything)
-Call `mcp_web_login` with empty arguments:
+Session auth is persisted to `~/.hemelin/session.json`, so once logged in it survives process restarts.
+If any tool returns `{"error":"auth_required","login_url":"..."}`, call `mcp_web_login` (or open the returned `login_url`):
 ```json
 { "name": "mcp_web_login", "arguments": {} }
 ```
-It returns `web_login_url`. Tell the user:
+It reuses a single local callback server per process and returns `web_login_url`. Tell the user:
 > "Please open this link in your browser, log in, choose an expiry (1h–24h), and click **Authorize & Return to Agent**: `<web_login_url>`"
 
-Once they click **Authorize & Return to Agent**, the browser redirects to the local callback and activates your session automatically.
+Once they click **Authorize & Return to Agent**, the browser POSTs the STS key to the local callback and activates your session automatically. If the callback is unreachable, the page shows the `hm_sts_...` key on screen—pass it to `mcp_exchange_sts`.
 
 ---
 
 ## Step 3 — Upload Photos / Videos (`upload_media`)
-If the user has local image/video files (up to 30), ask which file is the **cover photo**, then upload each file one by one:
+If the user has local image/video files (up to 30), ask which file is the **cover photo**, then upload them in a single call using `file_paths` or `directory` (or `file_path` for one file):
 ```json
 {
   "name": "upload_media",
   "arguments": {
-    "file_path": "/absolute/path/to/photo1.jpg",
+    "file_paths": ["/abs/path/cover.jpg", "/abs/path/room.jpg"],
     "scope": "listing"
   }
 }
 ```
-Response gives `{ "key": "listings/abc123.jpg" }`. Collect all returned `key` values into a list with the cover photo **first**.
-*(For tourist spots, set `"scope": "spot"`.)*
+Response returns each uploaded item with `{ "key": "listings/abc123.jpg", "url": "https://..." }`. Collect all `key` values with the cover photo **first**.
+*(For tourist spots, set `"scope": "spot"`. You can also pass `"directory": "/abs/path/assets"` instead of `file_paths`.)*
 
 ---
 
-## Step 4 — Create & Publish a Listing
-1. Ask the user for any missing required details:
+## Step 4 — Create & Publish a Listing (`compose_listing` or `create_listing`)
+**Fastest way — `compose_listing`** (uploads `file_paths` or `directory`, auto-geocodes `address_line1` + `city` if `latitude`/`longitude` are omitted, creates, and publishes in one call):
+```json
+{
+  "name": "compose_listing",
+  "arguments": {
+    "name": "Sunny 2BHK Apartment",
+    "description": "Spacious 2BHK near main road with parking.",
+    "property_type": "apartment",
+    "rent_amount": 15000,
+    "city": "Patna",
+    "address_line1": "Boring Road",
+    "file_paths": ["/abs/path/cover.jpg", "/abs/path/room.jpg"]
+  }
+}
+```
+1. Always ask the user for any missing required details before calling:
    - `name` (title)
    - `description`
    - `property_type` (`apartment`, `house`, `room`, `pg`, `studio`, `villa`, `commercial`, `plot`)
    - `rent_amount` (number)
-   - `city`, `address_line1`, `latitude`, `longitude`
-   - Optional: `deposit`, `rent_period` (`month`/`day`), `bedrooms`, `bathrooms`, `area_sqft`, `furnishing`, `amenities`, `images`
-2. Call `create_listing`:
+   - `city`, `address_line1` (`latitude` & `longitude` are optional — auto-geocoded from address if omitted)
+   - Optional: `deposit` (number), `rent_period` (`month`/`day`), `bedrooms`, `bathrooms`, `area_sqft`, `furnishing`, `amenities`, `images`
+2. Or call `create_listing` directly with pre-uploaded `images` keys, then call `publish_listing` with the returned `listing_id`:
 ```json
 {
   "name": "create_listing",
@@ -96,8 +112,6 @@ Response gives `{ "key": "listings/abc123.jpg" }`. Collect all returned `key` va
     "rent_amount": 15000,
     "city": "Patna",
     "address_line1": "Boring Road",
-    "latitude": 25.612,
-    "longitude": 85.115,
     "images": ["listings/cover.jpg", "listings/room.jpg"]
   }
 }
@@ -125,27 +139,29 @@ Response gives `{ "key": "listings/abc123.jpg" }`. Collect all returned `key` va
 ---
 
 ## Step 6 — Create & Manage Bookings
-- Request a booking:
+- Request a booking (IDs are strings, money values are numbers):
 ```json
 {
   "name": "create_booking",
   "arguments": {
     "listing_id": "<listing_id>",
-    "rent_amount": "15000",
-    "deposit": "30000",
+    "rent_amount": 15000,
+    "deposit": 30000,
     "start_date": "2026-01-10"
   }
 }
 ```
 - List my bookings: `{ "name": "my_bookings", "arguments": {} }`
-- Host accept: `{ "name": "accept_booking", "arguments": { "id": 12 } }`
-- Host reject: `{ "name": "reject_booking", "arguments": { "id": 12, "reason": "Not available" } }`
-- Complete: `{ "name": "complete_booking", "arguments": { "id": 12 } }`
-- Cancel: `{ "name": "cancel_booking", "arguments": { "id": 12 } }`
+- Host accept: `{ "name": "accept_booking", "arguments": { "id": "12" } }`
+- Host reject: `{ "name": "reject_booking", "arguments": { "id": "12", "reason": "Not available" } }`
+- Complete: `{ "name": "complete_booking", "arguments": { "id": "12" } }`
+- Cancel: `{ "name": "cancel_booking", "arguments": { "id": "12" } }`
 
 ---
 
-## Step 7 — Tourist Spots, Chat & Reviews
+## Step 7 — Search, Tourist Spots, Chat & Reviews
+- Search listings: `search_listings` (`q`, `city`, `locality`, `region`, `property_type`, `rent_min`, `rent_max`, `sort`, `limit`, `cursor`)
+- Search spots: `search_spots` (`q`, `category`, `lat`, `lng`, `radius_km`), `nearby_spots`, `get_spot`
 - Create spot: `create_spot` (`name`, `category`, `description`, `city`, `latitude`, `longitude`, `photos`, `cover_photo_key`) → then `submit_spot` (`id`).
 - Chat: `list_conversations` → `list_messages` → `send_message`.
 - Reviews: `get_rating_config` → `submit_review`.

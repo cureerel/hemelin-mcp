@@ -47,6 +47,6 @@ Add `./hemelin-mcp` to your MCP client (`mcpServers`):
 ## Step 3: Log In & Start Working
 1. Call the MCP tool `mcp_web_login` with `{}`.
 2. Give the returned `web_login_url` to the user to sign in on the browser and click **"Authorize & Return to Agent"**.
-3. Read [SKILL.md](./SKILL.md) for exact JSON examples for `upload_media`, `create_listing`, `publish_listing`, `update_listing`, `create_booking`, `cancel_booking`, `create_spot`, and chat.
+3. Read [SKILL.md](./SKILL.md) for exact JSON examples for `compose_listing`, batch `upload_media`, `create_listing`, `publish_listing`, `update_listing`, `search_listings` (with pagination & price filters), `search_spots`, `create_booking`, `cancel_booking`, `create_spot`, and chat. Sessions persist across restarts in `~/.hemelin/session.json`.
 
 *(Building or self-hosting from source? See [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md).)*

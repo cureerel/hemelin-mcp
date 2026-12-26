@@ -14,8 +14,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
-	"time"
+	"sync"
 
 	"github.com/cureerel/hemelin-mcp/internal/client"
 	"github.com/cureerel/hemelin-mcp/internal/config"
@@ -46,6 +47,62 @@ type toolDef struct {
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
+var (
+	cbOnce sync.Once
+	cbURL  string
+)
+
+func ensureCallbackServer(cfg config.Config, cli *client.HemelinClient) string {
+	cbOnce.Do(func() {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return
+		}
+		cbURL = fmt.Sprintf("http://%s/callback", ln.Addr().String())
+		mux := http.NewServeMux()
+		mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			sts := strings.TrimSpace(r.URL.Query().Get("sts_key"))
+			if sts == "" && r.Method == http.MethodPost {
+				var body struct {
+					STSKey string `json:"sts_key"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				sts = strings.TrimSpace(body.STSKey)
+			}
+			if sts == "" {
+				http.Error(w, "missing sts_key", http.StatusBadRequest)
+				return
+			}
+			if _, exErr := cli.ExchangeSTS(context.Background(), sts); exErr != nil {
+				http.Error(w, "failed to verify sts_key: "+exErr.Error(), http.StatusUnauthorized)
+				return
+			}
+			if r.Method == http.MethodPost {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"success":true,"message":"STS key verified and activated"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><body style="font-family:sans-serif;text-align:center;padding:48px"><h2>Hemelin Agent Authorized</h2><p>Your STS key was received and activated. You may close this window.</p></body></html>`))
+		})
+		srv := &http.Server{Handler: mux}
+		go func() {
+			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+				log.Printf("callback server stopped: %v", err)
+			}
+		}()
+		_ = cfg
+	})
+	return cbURL
+}
+
 func objSchema(props map[string]any, required ...string) map[string]any {
 	s := map[string]any{
 		"type":       "object",
@@ -60,36 +117,52 @@ func objSchema(props map[string]any, required ...string) map[string]any {
 func strProp(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 func numProp(desc string) map[string]any { return map[string]any{"type": "number", "description": desc} }
 func intProp(desc string) map[string]any { return map[string]any{"type": "integer", "description": desc} }
+func arrStrProp(desc string) map[string]any {
+	return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": desc}
+}
 
 func allTools() []toolDef {
 	return []toolDef{
 		// Auth & STS Key Management (User-only; zero admin/moderator tools)
-		{Name: "mcp_web_login", Description: "Get the Hemelin web login URL (WEB_LOGIN_URL) for the user to sign in and generate an STS key.", InputSchema: objSchema(map[string]any{})},
-		{Name: "mcp_login", Description: "Log in as a Hemelin user and issue an MCP STS key + short-lived access token.", InputSchema: objSchema(map[string]any{
-			"email": strProp("User email"), "password": strProp("User password"), "agent_name": strProp("Optional agent label"), "ttl_hours": intProp("STS key lifetime in hours (default 720)"),
+		{Name: "mcp_web_login", Description: "Get the reusable browser login URL (WEB_LOGIN_URL + callback) so the user can sign in and authorize this MCP session.", InputSchema: objSchema(map[string]any{})},
+		{Name: "mcp_login", Description: "Direct login with email + password (fallback when browser is unavailable).", InputSchema: objSchema(map[string]any{
+			"email": strProp("User email"), "password": strProp("User password"), "agent_name": strProp("Optional agent label"), "ttl_hours": intProp("STS key lifetime in hours (default 2, max 24)"),
 		}, "email", "password")},
 		{Name: "mcp_exchange_sts", Description: "Exchange an STS key (hm_sts_...) for a fresh user access token.", InputSchema: objSchema(map[string]any{"sts_key": strProp("STS key")}, "sts_key")},
-		{Name: "create_sts_key", Description: "Create a new STS key for the signed-in user.", InputSchema: objSchema(map[string]any{"name": strProp("Agent key label"), "ttl_hours": intProp("Lifetime in hours")})},
+		{Name: "create_sts_key", Description: "Create a new STS key for the signed-in user.", InputSchema: objSchema(map[string]any{"name": strProp("Agent key label"), "ttl_hours": intProp("Lifetime in hours (default 2, max 24)")})},
 		{Name: "list_sts_keys", Description: "List the signed-in user's STS keys.", InputSchema: objSchema(map[string]any{})},
-		{Name: "revoke_sts_key", Description: "Revoke an STS key by ID.", InputSchema: objSchema(map[string]any{"id": intProp("STS key ID")}, "id")},
+		{Name: "revoke_sts_key", Description: "Revoke an STS key by ID.", InputSchema: objSchema(map[string]any{"id": strProp("STS key ID")}, "id")},
 
-		// Media / Asset Upload
-		{Name: "upload_media", Description: "Upload a local photo or video file to Hemelin storage and return its storage key for create_listing / create_spot.", InputSchema: objSchema(map[string]any{
-			"file_path": strProp("Absolute path to local image/video (.jpg, .png, .webp, .mp4, .mov)"),
-			"scope":     strProp("listing | spot (default: listing)"),
-		}, "file_path")},
+		// Media / Asset Upload & One-Shot Compose
+		{Name: "upload_media", Description: "Upload one file, multiple file_paths[], or all images/videos in a directory. Returns storage keys AND resolved public URLs.", InputSchema: objSchema(map[string]any{
+			"file_path":  strProp("Single file path"),
+			"file_paths": arrStrProp("Array of local file paths"),
+			"directory":  strProp("Directory containing images/videos to upload"),
+			"scope":      strProp("listing | spot (default: listing)"),
+		})},
+		{Name: "compose_listing", Description: "One-shot tool: uploads file_paths[] or directory, auto-geocodes if lat/lng omitted, creates the listing, and publishes it.", InputSchema: objSchema(map[string]any{
+			"name": strProp("Title"), "description": strProp("Description"), "property_type": strProp("apartment|house|room|pg|studio|villa|commercial|plot"),
+			"rent_amount": numProp("Rent amount"), "city": strProp("City"), "address_line1": strProp("Street address"),
+			"latitude": numProp("Optional latitude (auto-geocoded if omitted)"), "longitude": numProp("Optional longitude (auto-geocoded if omitted)"),
+			"file_paths": arrStrProp("Local image/video paths (first is cover)"), "directory": strProp("Optional folder of images"),
+			"deposit": numProp("Optional deposit"), "bedrooms": intProp("Optional bedrooms"), "bathrooms": intProp("Optional bathrooms"),
+		}, "name", "description", "rent_amount", "city", "address_line1")},
 
 		// Listings (User / Host)
-		{Name: "search_listings", Description: "Search property listings by keyword, city, locality, property_type, or coordinates.", InputSchema: objSchema(map[string]any{
-			"q": strProp("Search query"), "city": strProp("City"), "locality": strProp("Locality"), "property_type": strProp("apartment|house|room|pg|studio|villa|commercial|plot"), "limit": intProp("Max results"),
+		{Name: "search_listings", Description: "Search property listings with keyword, city, locality, property_type, price range, sort, and pagination.", InputSchema: objSchema(map[string]any{
+			"q": strProp("Search query"), "city": strProp("City"), "locality": strProp("Locality"), "region": strProp("State/Region"),
+			"property_type": strProp("apartment|house|room|pg|studio|villa|commercial|plot"),
+			"rent_min": numProp("Minimum rent"), "rent_max": numProp("Maximum rent"),
+			"sort": strProp("latest|rent_asc|rent_desc|distance"), "limit": intProp("Page size"), "cursor": strProp("Next page cursor"),
 		})},
 		{Name: "get_listing", Description: "Get details for a property listing by ID.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id")},
 		{Name: "my_listings", Description: "List properties created by the signed-in user.", InputSchema: objSchema(map[string]any{})},
-		{Name: "create_listing", Description: "Create a new property listing draft (promotes user to host).", InputSchema: objSchema(map[string]any{
+		{Name: "create_listing", Description: "Create a new property listing draft (auto-geocodes lat/lng from address_line1+city if omitted).", InputSchema: objSchema(map[string]any{
 			"name": strProp("Title"), "description": strProp("Description"), "property_type": strProp("Property type slug"),
 			"rent_amount": numProp("Rent amount"), "city": strProp("City"), "address_line1": strProp("Street address"),
-			"latitude": numProp("Latitude"), "longitude": numProp("Longitude"),
-		}, "name", "description", "rent_amount", "city", "address_line1", "latitude", "longitude")},
+			"latitude": numProp("Optional latitude"), "longitude": numProp("Optional longitude"),
+			"images": arrStrProp("Storage keys from upload_media (first is cover)"),
+		}, "name", "description", "rent_amount", "city", "address_line1")},
 		{Name: "update_listing", Description: "Update an existing property listing owned by the user.", InputSchema: objSchema(map[string]any{
 			"id": strProp("Listing ID"), "patch": map[string]any{"type": "object", "description": "Fields to update"},
 		}, "id", "patch")},
@@ -98,6 +171,9 @@ func allTools() []toolDef {
 		{Name: "delete_listing", Description: "Delete a listing owned by the user.", InputSchema: objSchema(map[string]any{"id": strProp("Listing ID")}, "id")},
 
 		// Tourist Spots (User)
+		{Name: "search_spots", Description: "Search tourist spots by keyword, category, and coordinates.", InputSchema: objSchema(map[string]any{
+			"q": strProp("Search keyword"), "category": strProp("Spot category"), "lat": numProp("Latitude"), "lng": numProp("Longitude"), "radius_km": numProp("Radius in km"),
+		})},
 		{Name: "nearby_spots", Description: "Find nearby tourist spots around lat/lng.", InputSchema: objSchema(map[string]any{
 			"lat": numProp("Latitude"), "lng": numProp("Longitude"), "radius_km": numProp("Radius in km"), "q": strProp("Search query"), "category": strProp("Category"),
 		})},
@@ -115,24 +191,24 @@ func allTools() []toolDef {
 			"id": strProp("Spot ID"), "reason": strProp("Reason"), "details": strProp("Details"),
 		}, "id", "reason")},
 
-		// Bookings
+		// Bookings (unified string IDs, numeric money)
 		{Name: "create_booking", Description: "Request a booking for a listing.", InputSchema: objSchema(map[string]any{
-			"listing_id": strProp("Listing ID"), "rent_amount": strProp("Rent amount"), "deposit": strProp("Deposit"), "start_date": strProp("YYYY-MM-DD"),
+			"listing_id": strProp("Listing ID"), "rent_amount": numProp("Rent amount"), "deposit": numProp("Deposit"), "start_date": strProp("YYYY-MM-DD"),
 		}, "listing_id", "rent_amount", "deposit", "start_date")},
 		{Name: "my_bookings", Description: "List bookings for the signed-in user (as tenant or host).", InputSchema: objSchema(map[string]any{})},
-		{Name: "get_booking", Description: "Get booking details by ID.", InputSchema: objSchema(map[string]any{"id": intProp("Booking ID")}, "id")},
-		{Name: "accept_booking", Description: "Accept a pending booking (host).", InputSchema: objSchema(map[string]any{"id": intProp("Booking ID")}, "id")},
-		{Name: "reject_booking", Description: "Reject a pending booking (host).", InputSchema: objSchema(map[string]any{"id": intProp("Booking ID"), "reason": strProp("Reason")}, "id", "reason")},
-		{Name: "complete_booking", Description: "Mark a booking completed.", InputSchema: objSchema(map[string]any{"id": intProp("Booking ID")}, "id")},
-		{Name: "cancel_booking", Description: "Cancel a booking.", InputSchema: objSchema(map[string]any{"id": intProp("Booking ID")}, "id")},
+		{Name: "get_booking", Description: "Get booking details by ID.", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID")}, "id")},
+		{Name: "accept_booking", Description: "Accept a pending booking (host).", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID")}, "id")},
+		{Name: "reject_booking", Description: "Reject a pending booking (host).", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID"), "reason": strProp("Reason")}, "id", "reason")},
+		{Name: "complete_booking", Description: "Mark a booking completed.", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID")}, "id")},
+		{Name: "cancel_booking", Description: "Cancel a booking.", InputSchema: objSchema(map[string]any{"id": strProp("Booking ID")}, "id")},
 
 		// Chat & Notifications
 		{Name: "list_conversations", Description: "List the user's chat conversations.", InputSchema: objSchema(map[string]any{})},
-		{Name: "list_messages", Description: "List messages in a conversation.", InputSchema: objSchema(map[string]any{"conversation_id": intProp("Conversation ID")}, "conversation_id")},
-		{Name: "send_message", Description: "Send a chat message in a conversation.", InputSchema: objSchema(map[string]any{"conversation_id": intProp("Conversation ID"), "body": strProp("Message text")}, "conversation_id", "body")},
-		{Name: "create_direct_chat", Description: "Start or open a direct chat with another user.", InputSchema: objSchema(map[string]any{"other_user_id": intProp("Target user ID")}, "other_user_id")},
+		{Name: "list_messages", Description: "List messages in a conversation.", InputSchema: objSchema(map[string]any{"conversation_id": strProp("Conversation ID")}, "conversation_id")},
+		{Name: "send_message", Description: "Send a chat message in a conversation.", InputSchema: objSchema(map[string]any{"conversation_id": strProp("Conversation ID"), "body": strProp("Message text")}, "conversation_id", "body")},
+		{Name: "create_direct_chat", Description: "Start or open a direct chat with another user.", InputSchema: objSchema(map[string]any{"other_user_id": strProp("Target user ID")}, "other_user_id")},
 		{Name: "list_notifications", Description: "List the user's notifications.", InputSchema: objSchema(map[string]any{})},
-		{Name: "mark_notification_read", Description: "Mark a notification as read.", InputSchema: objSchema(map[string]any{"id": intProp("Notification ID")}, "id")},
+		{Name: "mark_notification_read", Description: "Mark a notification as read.", InputSchema: objSchema(map[string]any{"id": strProp("Notification ID")}, "id")},
 
 		// Ratings & Places
 		{Name: "get_rating_config", Description: "Get dynamic rating criteria for listing, host, user, or spot.", InputSchema: objSchema(map[string]any{"target_type": strProp("listing|host|user|spot")}, "target_type")},
@@ -146,60 +222,103 @@ func allTools() []toolDef {
 	}
 }
 
+func collectMediaPaths(args map[string]any) ([]string, error) {
+	var paths []string
+	if fp, ok := args["file_path"].(string); ok && strings.TrimSpace(fp) != "" {
+		paths = append(paths, strings.TrimSpace(fp))
+	}
+	if rawArr, ok := args["file_paths"].([]any); ok {
+		for _, item := range rawArr {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				paths = append(paths, strings.TrimSpace(s))
+			}
+		}
+	}
+	if dir, ok := args["directory"].(string); ok && strings.TrimSpace(dir) != "" {
+		entries, err := os.ReadDir(strings.TrimSpace(dir))
+		if err != nil {
+			return nil, fmt.Errorf("read directory failed: %w", err)
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			ext := strings.ToLower(filepath.Ext(e.Name()))
+			switch ext {
+			case ".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov":
+				paths = append(paths, filepath.Join(strings.TrimSpace(dir), e.Name()))
+			}
+		}
+		sort.Strings(paths)
+	}
+	return paths, nil
+}
+
+func uploadBatch(ctx context.Context, cli *client.HemelinClient, tok, scope string, paths []string) ([]map[string]any, []string, error) {
+	var items []map[string]any
+	var keys []string
+	for _, fp := range paths {
+		if len(keys) >= 30 {
+			break
+		}
+		data, err := os.ReadFile(fp)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read file %s failed: %w", fp, err)
+		}
+		ext := strings.ToLower(filepath.Ext(fp))
+		if ext == "" {
+			ext = ".jpg"
+		}
+		ct := mime.TypeByExtension(ext)
+		if ct == "" {
+			ct = "image/jpeg"
+		}
+		rb := make([]byte, 8)
+		_, _ = rand.Read(rb)
+		storagePath := "listings/" + hex.EncodeToString(rb) + ext
+		if scope == "spot" {
+			storagePath = "spots/mcp/" + hex.EncodeToString(rb) + ext
+		}
+		key, pubURL, err := cli.UploadFile(ctx, tok, storagePath, ct, data)
+		if err != nil {
+			return nil, nil, err
+		}
+		keys = append(keys, key)
+		items = append(items, map[string]any{"file": fp, "key": key, "url": pubURL, "content_type": ct, "size": len(data)})
+	}
+	return items, keys, nil
+}
+
+func jsonErr(errType, message string, extra map[string]any) error {
+	payload := map[string]any{"error": errType, "message": message}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	b, _ := json.Marshal(payload)
+	return fmt.Errorf("%s", string(b))
+}
+
 func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient, name string, args map[string]any, overrideSTS string) (string, error) {
 	str := func(k string) string { v, _ := args[k].(string); return v }
 	idStr := func(k string) string { return fmt.Sprintf("%v", args[k]) }
 
 	switch name {
 	case "mcp_web_login":
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return "", err
+		cb := ensureCallbackServer(cfg, cli)
+		loginURL := cfg.WebLoginURL
+		if cb != "" {
+			loginURL = cfg.WebLoginURL + "?callback=" + url.QueryEscape(cb)
 		}
-		cbURL := fmt.Sprintf("http://%s/callback", ln.Addr().String())
-		srv := &http.Server{}
-		mux := http.NewServeMux()
-		mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
-			sts := strings.TrimSpace(r.URL.Query().Get("sts_key"))
-			if sts == "" && r.Method == http.MethodPost {
-				var body struct {
-					STSKey string `json:"sts_key"`
-				}
-				_ = json.NewDecoder(r.Body).Decode(&body)
-				sts = strings.TrimSpace(body.STSKey)
-			}
-			if sts == "" {
-				http.Error(w, "missing sts_key", http.StatusBadRequest)
-				return
-			}
-			if _, exErr := cli.ExchangeSTS(context.Background(), sts); exErr != nil {
-				http.Error(w, "failed to verify sts_key: "+exErr.Error(), http.StatusUnauthorized)
-				return
-			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write([]byte(`<!doctype html><html><body style="font-family:sans-serif;text-align:center;padding:48px"><h2>Hemelin Agent Authorized</h2><p>Your STS key was received and activated. You may close this window.</p></body></html>`))
-			go func() {
-				time.Sleep(500 * time.Millisecond)
-				_ = srv.Shutdown(context.Background())
-			}()
-		})
-		srv.Handler = mux
-		go func() {
-			_ = srv.Serve(ln)
-			time.AfterFunc(10*time.Minute, func() { _ = srv.Close() })
-		}()
-
-		loginURL := cfg.WebLoginURL + "?callback=" + url.QueryEscape(cbURL)
 		b, _ := json.Marshal(map[string]any{
 			"web_login_url": loginURL,
-			"callback_url":  cbURL,
-			"instructions":  "Open web_login_url in the browser. After the user signs in and chooses an expiry, the browser redirects to callback_url and automatically authenticates this MCP session.",
+			"callback_url":  cb,
+			"instructions":  "Open web_login_url in the browser. After signing in and selecting an expiry, the browser sends the STS key to callback_url and activates this session.",
 		})
 		return string(b), nil
 	case "mcp_login":
 		raw, err := cli.Do(ctx, "POST", "/auth/mcp/login", args, "")
 		if err != nil {
-			return "", err
+			return "", jsonErr("login_failed", err.Error(), nil)
 		}
 		var env struct {
 			Data struct {
@@ -214,7 +333,7 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 	case "mcp_exchange_sts":
 		res, err := cli.ExchangeSTS(ctx, str("sts_key"))
 		if err != nil {
-			return "", err
+			return "", jsonErr("sts_exchange_failed", err.Error(), nil)
 		}
 		b, _ := json.Marshal(res)
 		return string(b), nil
@@ -223,6 +342,7 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 	isPublicRead := map[string]bool{
 		"search_listings":    true,
 		"get_listing":        true,
+		"search_spots":       true,
 		"nearby_spots":       true,
 		"get_spot":           true,
 		"get_rating_config":  true,
@@ -233,7 +353,12 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 
 	tok, err := cli.EnsureToken(ctx, overrideSTS, !isPublicRead)
 	if err != nil {
-		return "", fmt.Errorf("%w (open %s to sign in & get an STS key)", err, cfg.WebLoginURL)
+		cb := ensureCallbackServer(cfg, cli)
+		loginURL := cfg.WebLoginURL
+		if cb != "" {
+			loginURL = cfg.WebLoginURL + "?callback=" + url.QueryEscape(cb)
+		}
+		return "", jsonErr("auth_required", "User must sign in first", map[string]any{"login_url": loginURL, "callback_url": cb})
 	}
 
 	var method, path string
@@ -248,42 +373,86 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 		method, path = "DELETE", "/auth/mcp/sts-keys/"+idStr("id")
 
 	case "upload_media":
-		fp := str("file_path")
-		data, rerr := os.ReadFile(fp)
-		if rerr != nil {
-			return "", fmt.Errorf("read file failed: %w", rerr)
+		paths, perr := collectMediaPaths(args)
+		if perr != nil {
+			return "", jsonErr("invalid_input", perr.Error(), nil)
 		}
-		ext := strings.ToLower(filepath.Ext(fp))
-		if ext == "" {
-			ext = ".jpg"
+		if len(paths) == 0 {
+			return "", jsonErr("invalid_input", "provide file_path, file_paths[], or directory", nil)
 		}
-		ct := mime.TypeByExtension(ext)
-		if ct == "" {
-			ct = "image/jpeg"
-		}
-		rb := make([]byte, 8)
-		_, _ = rand.Read(rb)
-		scope := str("scope")
-		storagePath := "listings/" + hex.EncodeToString(rb) + ext
-		if scope == "spot" {
-			storagePath = "spots/mcp/" + hex.EncodeToString(rb) + ext
-		}
-		key, uerr := cli.UploadFile(ctx, tok, storagePath, ct, data)
+		items, keys, uerr := uploadBatch(ctx, cli, tok, str("scope"), paths)
 		if uerr != nil {
-			return "", uerr
+			return "", jsonErr("upload_failed", uerr.Error(), nil)
 		}
-		b, _ := json.Marshal(map[string]any{"key": key, "content_type": ct, "size": len(data)})
+		b, _ := json.Marshal(map[string]any{"uploaded": items, "keys": keys, "count": len(keys)})
+		return string(b), nil
+
+	case "compose_listing":
+		paths, perr := collectMediaPaths(args)
+		if perr != nil {
+			return "", jsonErr("invalid_input", perr.Error(), nil)
+		}
+		var keys []string
+		var uploaded []map[string]any
+		if len(paths) > 0 {
+			var uerr error
+			uploaded, keys, uerr = uploadBatch(ctx, cli, tok, "listing", paths)
+			if uerr != nil {
+				return "", jsonErr("upload_failed", uerr.Error(), nil)
+			}
+		}
+		payload := map[string]any{}
+		for k, v := range args {
+			if k != "file_paths" && k != "directory" && k != "file_path" {
+				payload[k] = v
+			}
+		}
+		if len(keys) > 0 {
+			payload["images"] = keys
+		}
+		if payload["latitude"] == nil || payload["longitude"] == nil {
+			lat, lng, gerr := client.GeocodeAddress(ctx, str("address_line1"), str("city"))
+			if gerr != nil {
+				return "", jsonErr("geocode_failed", "latitude/longitude missing and auto-geocode failed: "+gerr.Error(), nil)
+			}
+			payload["latitude"] = lat
+			payload["longitude"] = lng
+		}
+		rawCreate, cerr := cli.Do(ctx, "POST", "/listings", payload, tok)
+		if cerr != nil {
+			return "", jsonErr("api_error", cerr.Error(), nil)
+		}
+		var cr struct {
+			Data struct {
+				ListingID string `json:"listing_id"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(rawCreate, &cr)
+		if cr.Data.ListingID != "" {
+			_, _ = cli.Do(ctx, "POST", "/listings/"+cr.Data.ListingID+"/publish", nil, tok)
+		}
+		b, _ := json.Marshal(map[string]any{"listing_id": cr.Data.ListingID, "published": cr.Data.ListingID != "", "uploaded": uploaded})
 		return string(b), nil
 
 	case "search_listings":
 		method, path = "GET", "/search/listings"+client.BuildQuery(map[string]any{
-			"q": args["q"], "city": args["city"], "locality": args["locality"], "property_type": args["property_type"], "limit": args["limit"], "user_search": "true",
+			"q": args["q"], "city": args["city"], "locality": args["locality"], "region": args["region"],
+			"property_type": args["property_type"], "rent_min": args["rent_min"], "rent_max": args["rent_max"],
+			"sort": args["sort"], "limit": args["limit"], "cursor": args["cursor"], "user_search": "true",
 		})
 	case "get_listing":
 		method, path = "GET", "/listings/"+str("id")
 	case "my_listings":
 		method, path = "GET", "/listings"
 	case "create_listing":
+		if args["latitude"] == nil || args["longitude"] == nil {
+			lat, lng, gerr := client.GeocodeAddress(ctx, str("address_line1"), str("city"))
+			if gerr != nil {
+				return "", jsonErr("geocode_failed", "latitude/longitude missing and auto-geocode failed: "+gerr.Error(), nil)
+			}
+			args["latitude"] = lat
+			args["longitude"] = lng
+		}
 		method, path, body = "POST", "/listings", args
 	case "update_listing":
 		method, path, body = "PUT", "/listings/"+str("id"), args["patch"]
@@ -294,7 +463,7 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 	case "delete_listing":
 		method, path = "DELETE", "/listings/"+str("id")
 
-	case "nearby_spots":
+	case "search_spots", "nearby_spots":
 		method, path = "GET", "/spots/nearby"+client.BuildQuery(map[string]any{
 			"lat": args["lat"], "lng": args["lng"], "radius_km": args["radius_km"], "q": args["q"], "category": args["category"],
 		})
@@ -312,7 +481,12 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 		method, path, body = "POST", "/spots/"+str("id")+"/report", map[string]any{"reason": args["reason"], "details": args["details"]}
 
 	case "create_booking":
-		method, path, body = "POST", "/booking", args
+		method, path, body = "POST", "/booking", map[string]any{
+			"listing_id":  args["listing_id"],
+			"rent_amount": fmt.Sprintf("%v", args["rent_amount"]),
+			"deposit":     fmt.Sprintf("%v", args["deposit"]),
+			"start_date":  args["start_date"],
+		}
 	case "my_bookings":
 		method, path = "GET", "/booking"
 	case "get_booking":
@@ -351,12 +525,12 @@ func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient,
 		method, path = "GET", "/search/places"
 
 	default:
-		return "", fmt.Errorf("unknown tool: %s", name)
+		return "", jsonErr("unknown_tool", "unknown tool: "+name, nil)
 	}
 
 	raw, err := cli.Do(ctx, method, path, body, tok)
 	if err != nil {
-		return "", err
+		return "", jsonErr("api_error", err.Error(), nil)
 	}
 	return string(raw), nil
 }
@@ -369,7 +543,7 @@ func handleRPC(ctx context.Context, cfg config.Config, cli *client.HemelinClient
 			ID:      req.ID,
 			Result: map[string]any{
 				"protocolVersion": "2024-11-05",
-				"serverInfo":      map[string]any{"name": "hemelin-mcp", "version": "1.0.0"},
+				"serverInfo":      map[string]any{"name": "hemelin-mcp", "version": "1.1.0"},
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 			},
 		}
@@ -453,7 +627,6 @@ func main() {
 		log.Fatal(http.ListenAndServe(addr, mux))
 	}
 
-	// Default: stdio transport
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(os.Stdout)
