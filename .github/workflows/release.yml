@@ -2,6 +2,8 @@ name: Release Hemelin MCP Binaries
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -21,11 +23,25 @@ jobs:
         with:
           go-version: "1.24"
 
-      - name: Build Cross-Platform Binaries
+      - name: Build Cross-Platform Binaries (macOS arm64/amd64, Linux amd64/arm64, Windows amd64)
         run: make build-all
+
+      - name: Determine Release Tag
+        id: tag
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "name=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            TAG="v0.1.${GITHUB_RUN_NUMBER}"
+            git tag -f "$TAG"
+            git push -f origin "$TAG"
+            echo "name=$TAG" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          make_latest: true
           files: dist/*
           generate_release_notes: true
