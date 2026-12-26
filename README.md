@@ -1,19 +1,52 @@
-# Hemelin MCP Server (`hemelin-mcp`)
+# Hemelin MCP (`hemelin-mcp`)
 
-Prebuilt Go MCP server for **Hemelin** with **browser STS callback login** (`mcp_web_login`), **media upload** (`upload_media`), and **user-scoped tools** (listings, tourist spots, bookings, chat, notifications, ratings, places). Zero admin or moderator tools are included.
+**For AI Agents:** Follow these 3 steps in order.
+- **DO NOT** `git clone` this repository.
+- **DO NOT** run `go build`.
+- **DO NOT** read or ask the user for `.env` or an STS key.
 
-## For AI Agents
-Read [SKILL.md](./SKILL.md) (or `skills/SKILL.md`).
-- **Do not clone or build from source** — download the prebuilt binary directly from:
-  `https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-<os>-<arch>`
-- **Do not read or ask for `.env` files** — call `mcp_web_login` to open the browser login & STS expiry selector (`WEB_LOGIN_URL`), which automatically calls back with an STS key.
+---
 
-## Release Binaries
-- `hemelin-mcp-darwin-arm64`
-- `hemelin-mcp-darwin-amd64`
-- `hemelin-mcp-linux-amd64`
-- `hemelin-mcp-linux-arm64`
-- `hemelin-mcp-windows-amd64.exe`
+## Step 1: Download the Binary
+Pick the URL for the user's machine and download it:
 
-## Hosted Mode (`mcp.domain.com`)
-Run `./hemelin-mcp` with `MCP_TRANSPORT=http` and `MCP_PORT=8090`. Clients send JSON-RPC `POST /mcp` with `Authorization: Bearer <hm_sts_key>` or `X-Hemelin-STS-Key: <hm_sts_key>`.
+- **macOS Apple Silicon (`M1/M2/M3/M4`)**:
+  ```bash
+  curl -fsSL "https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-darwin-arm64" -o ./hemelin-mcp && chmod +x ./hemelin-mcp
+  ```
+- **macOS Intel**:
+  ```bash
+  curl -fsSL "https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-darwin-amd64" -o ./hemelin-mcp && chmod +x ./hemelin-mcp
+  ```
+- **Linux x86_64**:
+  ```bash
+  curl -fsSL "https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-linux-amd64" -o ./hemelin-mcp && chmod +x ./hemelin-mcp
+  ```
+- **Linux ARM64**:
+  ```bash
+  curl -fsSL "https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-linux-arm64" -o ./hemelin-mcp && chmod +x ./hemelin-mcp
+  ```
+- **Windows x86_64**:
+  ```powershell
+  curl.exe -fsSL "https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-windows-amd64.exe" -o hemelin-mcp.exe
+  ```
+
+## Step 2: Connect the MCP Server (`stdio`)
+Add `./hemelin-mcp` to your MCP client (`mcpServers`):
+```json
+{
+  "mcpServers": {
+    "hemelin": {
+      "command": "/ABSOLUTE/PATH/TO/hemelin-mcp"
+    }
+  }
+}
+```
+*(Optional env vars if targeting production instead of localhost: `HEMELIN_API_URL=https://hemelinapi.cureerel.com`, `WEB_LOGIN_URL=https://hemelin.cureerel.com/mcp/auth`.)*
+
+## Step 3: Log In & Start Working
+1. Call the MCP tool `mcp_web_login` with `{}`.
+2. Give the returned `web_login_url` to the user to sign in on the browser and click **"Authorize & Return to Agent"**.
+3. Read [SKILL.md](./SKILL.md) for exact JSON examples for `upload_media`, `create_listing`, `publish_listing`, `update_listing`, `create_booking`, `cancel_booking`, `create_spot`, and chat.
+
+*(Building or self-hosting from source? See [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md).)*
