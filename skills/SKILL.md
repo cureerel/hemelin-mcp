@@ -15,26 +15,17 @@ Repository: **https://github.com/cureerel/hemelin-mcp**
 
 ---
 
-## Step 1 — Download the Prebuilt Binary
-Run the command for the user's OS (`uname -s` / `uname -m`):
-- macOS Apple Silicon (`Darwin` + `arm64`):
-  ```bash
-  curl -fsSL "https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-darwin-arm64" -o ./hemelin-mcp && chmod +x ./hemelin-mcp
-  ```
-- macOS Intel (`Darwin` + `x86_64`):
-  ```bash
-  curl -fsSL "https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-darwin-amd64" -o ./hemelin-mcp && chmod +x ./hemelin-mcp
-  ```
-- Linux x86_64 (`Linux` + `x86_64`):
-  ```bash
-  curl -fsSL "https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-linux-amd64" -o ./hemelin-mcp && chmod +x ./hemelin-mcp
-  ```
-- Linux ARM64 (`Linux` + `aarch64`):
-  ```bash
-  curl -fsSL "https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-linux-arm64" -o ./hemelin-mcp && chmod +x ./hemelin-mcp
-  ```
-- Windows:
-  Download `https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-windows-amd64.exe`.
+## Step 1 — 1-Command Download & Install
+Run on macOS or Linux (auto-detects OS & CPU and makes `./hemelin-mcp` executable):
+```bash
+curl -fsSL https://raw.githubusercontent.com/cureerel/hemelin-mcp/main/install.sh | bash
+```
+- Windows: download `https://github.com/cureerel/hemelin-mcp/releases/latest/download/hemelin-mcp-windows-amd64.exe`.
+
+Quick CLI checks (optional before mounting in `mcpServers`):
+- `./hemelin-mcp --status` — check if already signed in
+- `./hemelin-mcp --login` — print `web_login_url` for the user and wait for browser authorization
+- `./hemelin-mcp --set-sts <hm_sts_...>` — save a manual STS key from `/mcp/keys`
 
 Register in `mcpServers`:
 ```json

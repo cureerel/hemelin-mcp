@@ -17,10 +17,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cureerel/hemelin-mcp/internal/client"
 	"github.com/cureerel/hemelin-mcp/internal/config"
 )
+
+const mcpVersion = "0.2.0"
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -50,6 +53,7 @@ type toolDef struct {
 var (
 	cbOnce sync.Once
 	cbURL  string
+	cbDone = make(chan struct{}, 4)
 )
 
 func ensureCallbackServer(cfg config.Config, cli *client.HemelinClient) string {
@@ -83,6 +87,10 @@ func ensureCallbackServer(cfg config.Config, cli *client.HemelinClient) string {
 			if _, exErr := cli.ExchangeSTS(context.Background(), sts); exErr != nil {
 				http.Error(w, "failed to verify sts_key: "+exErr.Error(), http.StatusUnauthorized)
 				return
+			}
+			select {
+			case cbDone <- struct{}{}:
+			default:
 			}
 			if r.Method == http.MethodPost {
 				w.Header().Set("Content-Type", "application/json")
@@ -589,9 +597,88 @@ func handleRPC(ctx context.Context, cfg config.Config, cli *client.HemelinClient
 	}
 }
 
+func printUsage() {
+	fmt.Println(`hemelin-mcp — Hemelin MCP Server (stdio & HTTP)
+
+Quick Start:
+  hemelin-mcp --login               Start callback server, print web_login_url, and wait for browser auth
+  hemelin-mcp --set-sts <hm_sts>    Exchange and save a manual STS key from /mcp/keys
+  hemelin-mcp --status              Show current session status and configured URLs
+  hemelin-mcp --version             Print version
+  hemelin-mcp                       Start MCP server (stdio by default, or HTTP when MCP_TRANSPORT=http)
+
+Environment:
+  HEMELIN_API_URL   Backend API base URL (default: http://localhost:4444)
+  WEB_LOGIN_URL     Web auth page URL (default: http://localhost:5173/mcp/auth)
+  HEMELIN_STS_KEY   Optional pre-configured STS key`)
+}
+
+func runCLIFlag(cfg config.Config, cli *client.HemelinClient, args []string) (handled bool, exitCode int) {
+	if len(args) == 0 {
+		return false, 0
+	}
+	switch args[0] {
+	case "--help", "-h", "help":
+		printUsage()
+		return true, 0
+	case "--version", "-v", "version":
+		fmt.Println("hemelin-mcp", mcpVersion)
+		return true, 0
+	case "--status":
+		_, err := cli.EnsureToken(context.Background(), "", true)
+		out, _ := json.Marshal(map[string]any{
+			"authenticated": err == nil,
+			"api_url":       cfg.APIURL,
+			"web_login_url": cfg.WebLoginURL,
+		})
+		fmt.Println(string(out))
+		return true, 0
+	case "--set-sts":
+		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
+			fmt.Fprintln(os.Stderr, `{"error":"missing_sts_key","message":"usage: hemelin-mcp --set-sts hm_sts_..."}`)
+			return true, 1
+		}
+		if _, err := cli.ExchangeSTS(context.Background(), args[1]); err != nil {
+			out, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+			fmt.Fprintln(os.Stderr, string(out))
+			return true, 1
+		}
+		out, _ := json.Marshal(map[string]any{"ok": true, "authenticated": true, "api_url": cfg.APIURL})
+		fmt.Println(string(out))
+		return true, 0
+	case "--login":
+		cb := ensureCallbackServer(cfg, cli)
+		loginURL := cfg.WebLoginURL
+		if cb != "" {
+			loginURL = cfg.WebLoginURL + "?callback=" + url.QueryEscape(cb)
+		}
+		out, _ := json.Marshal(map[string]any{
+			"web_login_url": loginURL,
+			"callback_url":  cb,
+			"instructions":  "Give web_login_url to the user as a clickable link. Waiting up to 5 minutes for browser authorization...",
+		})
+		fmt.Println(string(out))
+		select {
+		case <-cbDone:
+			okOut, _ := json.Marshal(map[string]any{"ok": true, "authenticated": true})
+			fmt.Println(string(okOut))
+			return true, 0
+		case <-time.After(5 * time.Minute):
+			fmt.Fprintln(os.Stderr, `{"ok":false,"error":"login_timeout","message":"Timed out waiting for browser authorization. Ask user for a manual STS key from /mcp/keys and run --set-sts."}`)
+			return true, 1
+		}
+	default:
+		return false, 0
+	}
+}
+
 func main() {
 	cfg := config.Load()
 	cli := client.New(cfg.APIURL, cfg.DefaultSTS)
+
+	if handled, code := runCLIFlag(cfg, cli, os.Args[1:]); handled {
+		os.Exit(code)
+	}
 
 	if cfg.Transport == "http" {
 		mux := http.NewServeMux()
