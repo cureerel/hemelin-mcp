@@ -10,7 +10,7 @@ Repository: **https://github.com/cureerel/hemelin-mcp**
 ## Strict Rules (Read First)
 1. **NEVER** `git clone` this repository.
 2. **NEVER** run `go build`.
-3. **NEVER** look for, read, or ask the user for `.env` or a manual STS key.
+3. **NEVER** look for or read `.env` files. (Only ask the user for a manual STS key from `/mcp/keys` if `mcp_web_login` fails or the callback is unreachable.)
 4. **ALWAYS** ask the user before guessing any missing price, address, coordinates, or cover photo.
 
 ---
@@ -58,7 +58,13 @@ If any tool returns `{"error":"auth_required","login_url":"..."}`, call `mcp_web
 It reuses a single local callback server per process and returns `web_login_url`. **Do NOT try to open a browser yourself** — send the clickable `web_login_url` to the user:
 > "Please open this link in your browser (sign in first if needed), choose an expiry (1h–24h), and click **Authorize & Return to Agent**: `<web_login_url>`"
 
-Once they click **Authorize & Return to Agent**, the browser POSTs the STS key to the local callback and activates your session automatically. If the callback is unreachable, the page shows the `hm_sts_...` key on screen—pass it to `mcp_exchange_sts`.
+Once they click **Authorize & Return to Agent**, the browser POSTs the STS key to the local callback and activates your session automatically.
+
+**Fallback if `mcp_web_login` / callback fails:**
+If the browser callback is unreachable (or the user is on a headless/remote setup), ask the user to open **`/mcp/keys`** on the Hemelin website (Account → **Manage MCP STS Keys**), generate an STS key (`hm_sts_...`), and paste it to you (or copy the fallback key shown on `/mcp/auth`). Then activate your session by calling:
+```json
+{ "name": "mcp_exchange_sts", "arguments": { "sts_key": "hm_sts_..." } }
+```
 
 ---
 
