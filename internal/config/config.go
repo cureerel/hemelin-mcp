@@ -7,21 +7,23 @@ import (
 )
 
 type Config struct {
-	APIURL       string
-	DefaultSTS   string
-	Transport    string // "stdio" | "http"
-	Host         string
-	Port         string
+	APIURL      string
+	WebLoginURL string
+	DefaultSTS  string
+	Transport   string // "stdio" | "http"
+	Host        string
+	Port        string
 }
 
 func Load() Config {
 	loadDotEnv(".env")
 	return Config{
-		APIURL:     strings.TrimRight(getEnv("HEMELIN_API_URL", "http://localhost:4444"), "/"),
-		DefaultSTS: strings.TrimSpace(os.Getenv("HEMELIN_STS_KEY")),
-		Transport:  strings.ToLower(getEnv("MCP_TRANSPORT", "stdio")),
-		Host:       getEnv("MCP_HOST", "0.0.0.0"),
-		Port:       getEnv("MCP_PORT", "8090"),
+		APIURL:      strings.TrimRight(getEnv("HEMELIN_API_URL", "http://localhost:4444"), "/"),
+		WebLoginURL: strings.TrimSpace(getEnv("WEB_LOGIN_URL", "http://localhost:5173/mcp/auth")),
+		DefaultSTS:  strings.TrimSpace(os.Getenv("HEMELIN_STS_KEY")),
+		Transport:   strings.ToLower(getEnv("MCP_TRANSPORT", "stdio")),
+		Host:        getEnv("MCP_HOST", "0.0.0.0"),
+		Port:        getEnv("MCP_PORT", "8090"),
 	}
 }
 

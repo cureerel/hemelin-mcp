@@ -62,10 +62,10 @@ Authorization: Bearer <hm_sts_key>
 
 ## 4. Authenticate & Manage STS Keys
 1. Authenticated tools **require a valid user login** — without logging in, protected calls will fail.
-2. Call tool `mcp_login` with `{ "email": "...", "password": "...", "agent_name": "My Agent", "ttl_hours": 2 }`.
-   - This calls `POST /auth/mcp/login`, sets the active session token, and returns a short-lived `sts_key` (`hm_sts_...`, default 2h, max 24h).
-   - Once the STS key expires, the session is cleared and the user must log in again via `mcp_login`.
-3. Manage keys anytime with:
+2. **Browser Login (Recommended)**: Call `mcp_web_login` to get `WEB_LOGIN_URL` (default `http://localhost:5173/mcp/auth`), open it in a browser so the user logs in and generates an `hm_sts_...` key, then call `mcp_exchange_sts` with `{ "sts_key": "hm_sts_..." }`.
+3. **Direct Login**: Or call `mcp_login` with `{ "email": "...", "password": "...", "agent_name": "My Agent", "ttl_hours": 2 }` (default 2h, max 24h).
+4. Once the STS key expires, the session is cleared and the user must log in again.
+5. Manage keys anytime with:
    - `create_sts_key` (`POST /auth/mcp/sts-keys`)
    - `list_sts_keys` (`GET /auth/mcp/sts-keys`)
    - `revoke_sts_key` (`DELETE /auth/mcp/sts-keys/:id`)

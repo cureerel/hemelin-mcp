@@ -57,6 +57,7 @@ func intProp(desc string) map[string]any { return map[string]any{"type": "intege
 func allTools() []toolDef {
 	return []toolDef{
 		// Auth & STS Key Management (User-only; zero admin/moderator tools)
+		{Name: "mcp_web_login", Description: "Get the Hemelin web login URL (WEB_LOGIN_URL) for the user to sign in and generate an STS key.", InputSchema: objSchema(map[string]any{})},
 		{Name: "mcp_login", Description: "Log in as a Hemelin user and issue an MCP STS key + short-lived access token.", InputSchema: objSchema(map[string]any{
 			"email": strProp("User email"), "password": strProp("User password"), "agent_name": strProp("Optional agent label"), "ttl_hours": intProp("STS key lifetime in hours (default 720)"),
 		}, "email", "password")},
@@ -132,11 +133,17 @@ func allTools() []toolDef {
 	}
 }
 
-func callTool(ctx context.Context, cli *client.HemelinClient, name string, args map[string]any, overrideSTS string) (string, error) {
+func callTool(ctx context.Context, cfg config.Config, cli *client.HemelinClient, name string, args map[string]any, overrideSTS string) (string, error) {
 	str := func(k string) string { v, _ := args[k].(string); return v }
 	idStr := func(k string) string { return fmt.Sprintf("%v", args[k]) }
 
 	switch name {
+	case "mcp_web_login":
+		b, _ := json.Marshal(map[string]any{
+			"web_login_url": cfg.WebLoginURL,
+			"instructions":  "Open web_login_url in your browser, sign in as a Hemelin user, generate an STS key (hm_sts_...), and pass it to mcp_exchange_sts.",
+		})
+		return string(b), nil
 	case "mcp_login":
 		raw, err := cli.Do(ctx, "POST", "/auth/mcp/login", args, "")
 		if err != nil {
@@ -174,7 +181,7 @@ func callTool(ctx context.Context, cli *client.HemelinClient, name string, args 
 
 	tok, err := cli.EnsureToken(ctx, overrideSTS, !isPublicRead)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w (open %s to sign in & get an STS key)", err, cfg.WebLoginURL)
 	}
 
 	var method, path string
@@ -274,7 +281,7 @@ func callTool(ctx context.Context, cli *client.HemelinClient, name string, args 
 	return string(raw), nil
 }
 
-func handleRPC(ctx context.Context, cli *client.HemelinClient, req rpcRequest, overrideSTS string) *rpcResponse {
+func handleRPC(ctx context.Context, cfg config.Config, cli *client.HemelinClient, req rpcRequest, overrideSTS string) *rpcResponse {
 	switch req.Method {
 	case "initialize":
 		return &rpcResponse{
@@ -305,7 +312,7 @@ func handleRPC(ctx context.Context, cli *client.HemelinClient, req rpcRequest, o
 		if p.Arguments == nil {
 			p.Arguments = map[string]any{}
 		}
-		text, err := callTool(ctx, cli, p.Name, p.Arguments, overrideSTS)
+		text, err := callTool(ctx, cfg, cli, p.Name, p.Arguments, overrideSTS)
 		if err != nil {
 			return &rpcResponse{
 				JSONRPC: "2.0",
@@ -355,7 +362,7 @@ func main() {
 					overrideSTS = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 				}
 			}
-			resp := handleRPC(r.Context(), cli, req, overrideSTS)
+			resp := handleRPC(r.Context(), cfg, cli, req, overrideSTS)
 			w.Header().Set("Content-Type", "application/json")
 			if resp != nil {
 				_ = json.NewEncoder(w).Encode(resp)
@@ -379,7 +386,7 @@ func main() {
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
 			continue
 		}
-		resp := handleRPC(context.Background(), cli, req, "")
+		resp := handleRPC(context.Background(), cfg, cli, req, "")
 		if resp != nil {
 			_ = enc.Encode(resp)
 		}
